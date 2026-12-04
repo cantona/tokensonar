@@ -43,7 +43,16 @@ impl Default for State {
     }
 }
 
-/// The newest reset post that was delivered.
+impl State {
+    pub fn last_matches(&self) -> Vec<LastMatch> {
+        self.accounts
+            .values()
+            .filter_map(|a| a.last_match.clone())
+            .collect()
+    }
+}
+
+/// The newest reset post that was delivered, for `usage`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastMatch {
     pub provider: Provider,
@@ -195,5 +204,30 @@ mod tests {
         assert!(err.contains(r#"has version "1""#), "{err}");
         fs::write(&path, r#"{"version": 1, "accounts": []}"#).unwrap();
         assert!(StateStore::new(&path).load().is_err());
+    }
+
+    #[test]
+    fn last_matches_skips_accounts_without_one() {
+        let last = LastMatch {
+            provider: Provider::Codex,
+            username: "someone".into(),
+            id: "98".into(),
+            url: "u".into(),
+            label: "Banked reset".into(),
+            text: "t".into(),
+            created_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+        };
+        let mut state = State::default();
+        state.accounts.insert(
+            "codex:someone".into(),
+            Account {
+                last_match: Some(last.clone()),
+                ..Account::default()
+            },
+        );
+        state
+            .accounts
+            .insert("claude:other".into(), Account::default());
+        assert_eq!(state.last_matches(), [last]);
     }
 }

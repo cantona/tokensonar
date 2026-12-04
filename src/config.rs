@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use lettre::message::Mailbox;
 
 use crate::provider::Provider;
+use crate::usage::Profile;
 
 pub const DEFAULT_WATCH: &str = "codex:thsottiaux,claude:ClaudeDevs";
 /// Accounts that post only about their provider, so a post of theirs needs no
@@ -267,6 +268,15 @@ impl Lookup<'_> {
         Ok(value)
     }
 
+    fn profiles(&self) -> Result<Vec<Profile>> {
+        self.string("PROFILES", "")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|spec| Profile::parse_spec(spec).context("in PROFILES"))
+            .collect()
+    }
+
     fn state_file(&self) -> Result<PathBuf> {
         match self.raw("STATE_FILE").filter(|v| !v.trim().is_empty()) {
             Some(path) => Ok(expand_home(path.trim())),
@@ -318,6 +328,29 @@ pub fn default_env_file() -> Result<PathBuf> {
         return Ok(local);
     }
     Ok(xdg_dir("XDG_CONFIG_HOME", ".config")?.join("tokensonar/config.env"))
+}
+
+/// What `usage` and `profiles` read: only their own two settings, so a
+/// mistake in the watcher's settings does not take the usage display down.
+#[derive(Debug, Clone)]
+pub struct UsageSettings {
+    /// Sign-ins `usage` shows; empty means the detected ones.
+    pub profiles: Vec<Profile>,
+    pub state_file: PathBuf,
+}
+
+impl UsageSettings {
+    pub fn from_env_file(path: &Path) -> Result<Self> {
+        Self::from_lookup(&layered(load_dotenv(path)?))
+    }
+
+    pub fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Result<Self> {
+        let env = Lookup { get };
+        Ok(Self {
+            profiles: env.profiles()?,
+            state_file: env.state_file()?,
+        })
+    }
 }
 
 const MAIL_SETTINGS: &[&str] = &[
@@ -589,6 +622,36 @@ mod tests {
             config.keywords.product_for(Provider::Codex),
             DEFAULT_CODEX_PRODUCT_KEYWORDS
         );
+    }
+
+    #[test]
+    fn reads_profiles() {
+        let get = lookup(&[("PROFILES", "codex:/a/.codex, claude:work=/b/.claude-work")]);
+        let settings = UsageSettings::from_lookup(&get).unwrap();
+        let names: Vec<_> = settings.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["codex", "work"]);
+        assert!(
+            UsageSettings::from_lookup(&lookup(&[]))
+                .unwrap()
+                .profiles
+                .is_empty()
+        );
+        assert!(
+            UsageSettings::from_lookup(&lookup(&[("PROFILES", "/a/.codex")])).is_err()
+        );
+    }
+
+    #[test]
+    fn usage_ignores_broken_watcher_settings() {
+        let get = lookup(&[
+            ("WATCH", "codex:bad name"),
+            ("POLL_INTERVAL_SECONDS", "10"),
+            ("SMTP_USE_SSL", "maybe"),
+            ("STATE_FILE", "/tmp/s.json"),
+        ]);
+        assert!(Config::from_lookup(&get).is_err());
+        let settings = UsageSettings::from_lookup(&get).unwrap();
+        assert_eq!(settings.state_file, PathBuf::from("/tmp/s.json"));
     }
 
     #[test]

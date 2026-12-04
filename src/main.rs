@@ -5,7 +5,9 @@ mod config;
 mod mail;
 mod post;
 mod provider;
+mod render;
 mod state;
+mod usage;
 mod watch;
 mod x;
 
@@ -16,8 +18,11 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 
-use config::Config;
+use config::{Config, UsageSettings};
 use mail::Mailer;
+use provider::Provider;
+use state::StateStore;
+use usage::Profile;
 use x::XClient;
 
 static VERBOSE: AtomicBool = AtomicBool::new(false);
@@ -50,10 +55,12 @@ macro_rules! debug {
 const USAGE: &str = "\
 Usage:
   tokensonar [watch] [--once | --daemon | --test-email] [--dry-run]
+  tokensonar usage [--json] [--no-account] [--provider NAME]... [--profile SPEC]...
+  tokensonar profiles [--json] [--provider NAME]...
 Common options: [--env-file PATH] [--verbose]
 
-Watches X accounts for news about Codex and Claude limit resets (banked and
-global), reporting them by email.
+Shows Codex and Claude usage limits, and watches X accounts for news about
+limit resets (banked and global), reporting them by email.
 
 Commands:
   watch             check the WATCH accounts on X and email reset posts (default)
@@ -61,6 +68,15 @@ Commands:
     --daemon        keep running, polling every POLL_INTERVAL_SECONDS
     --test-email    send a test email only
     --dry-run       read and filter posts, but send nothing and keep state unchanged
+  usage             print usage windows, banked resets, extra usage and the latest reset post
+    --json          print it as JSON
+    --no-account    leave out the signed-in account (name, email, organization)
+    --provider NAME codex or claude; repeat for both (default: both)
+    --profile SPEC  a sign-in directory, PROVIDER:PATH or PROVIDER:NAME=PATH;
+                    repeatable; replaces the detected ones
+  profiles          list the sign-ins usage shows: PROFILES from the settings,
+                    else the detected ones (~/.codex*, ~/.claude*, CODEX_HOME,
+                    CLAUDE_CONFIG_DIR)
 
   --env-file PATH   settings file (default ./.env, else ~/.config/tokensonar/config.env)
   --verbose         show debug logs
@@ -70,6 +86,8 @@ Commands:
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
     Watch,
+    Usage,
+    Profiles,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,8 +102,12 @@ struct Args {
     command: Command,
     mode: Mode,
     dry_run: bool,
+    json: bool,
+    no_account: bool,
     verbose: bool,
     env_file: Option<PathBuf>,
+    providers: Vec<Provider>,
+    profiles: Vec<Profile>,
 }
 
 enum Parsed {
@@ -98,6 +120,8 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Parsed> {
     let mut iter = argv.into_iter().peekable();
     let command = match iter.peek().map(String::as_str) {
         Some("watch") => Command::Watch,
+        Some("usage") => Command::Usage,
+        Some("profiles") => Command::Profiles,
         Some(other) if !other.starts_with('-') => {
             bail!("unknown command {other:?}\n\n{USAGE}")
         }
@@ -112,16 +136,44 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Parsed> {
         command,
         mode: Mode::Once,
         dry_run: false,
+        json: false,
+        no_account: false,
         verbose: false,
         env_file: None,
+        providers: Vec::new(),
+        profiles: Vec::new(),
     };
     while let Some(arg) = iter.next() {
+        let watch_only = matches!(
+            arg.as_str(),
+            "--once" | "--daemon" | "--test-email" | "--dry-run"
+        );
+        if watch_only && command != Command::Watch {
+            bail!("{arg} only applies to the watch command");
+        }
+        let usage_only = matches!(arg.as_str(), "--json" | "--provider" | "--profile");
+        if usage_only && command == Command::Watch {
+            bail!("{arg} only applies to the usage and profiles commands");
+        }
+        if matches!(arg.as_str(), "--profile" | "--no-account")
+            && command != Command::Usage
+        {
+            bail!("{arg} only applies to the usage command");
+        }
         let selected = match arg.as_str() {
             "--once" => Some(Mode::Once),
             "--daemon" => Some(Mode::Daemon),
             "--test-email" => Some(Mode::TestEmail),
             "--dry-run" => {
                 args.dry_run = true;
+                None
+            }
+            "--json" => {
+                args.json = true;
+                None
+            }
+            "--no-account" => {
+                args.no_account = true;
                 None
             }
             "--verbose" => {
@@ -133,6 +185,23 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Parsed> {
                     bail!("--env-file needs a path")
                 };
                 args.env_file = Some(PathBuf::from(path));
+                None
+            }
+            "--provider" => {
+                let Some(name) = iter.next() else {
+                    bail!("--provider needs codex or claude")
+                };
+                let provider = Provider::parse(&name)?;
+                if !args.providers.contains(&provider) {
+                    args.providers.push(provider);
+                }
+                None
+            }
+            "--profile" => {
+                let Some(spec) = iter.next() else {
+                    bail!("--profile needs PROVIDER:PATH")
+                };
+                args.profiles.push(Profile::parse_spec(&spec)?);
                 None
             }
             "-h" | "--help" => return Ok(Parsed::Help),
@@ -192,6 +261,81 @@ fn run_watch(args: &Args, config: &Config) -> Result<()> {
     }
 }
 
+/// `--profile`, else PROFILES from the settings, else the detected sign-ins;
+/// `--provider` narrows the last two.
+fn selected_profiles(args: &Args, settings: &UsageSettings) -> Result<Vec<Profile>> {
+    if !args.profiles.is_empty() {
+        return Ok(args.profiles.clone());
+    }
+    let providers = if args.providers.is_empty() {
+        Provider::ALL.to_vec()
+    } else {
+        args.providers.clone()
+    };
+    if !settings.profiles.is_empty() {
+        return Ok(settings
+            .profiles
+            .iter()
+            .filter(|p| providers.contains(&p.provider))
+            .cloned()
+            .collect());
+    }
+    usage::detect(&providers)
+}
+
+fn run_usage(args: &Args, settings: &UsageSettings) -> Result<()> {
+    let profiles = selected_profiles(args, settings)?;
+    if profiles.is_empty() {
+        bail!("no Codex or Claude sign-in found; sign in with `codex login` or `claude`");
+    }
+    // The posts are an extra; a broken state file is the watcher's problem.
+    let posts = match StateStore::new(&settings.state_file).load() {
+        Ok(state) => state.last_matches(),
+        Err(e) => {
+            warn!("reset posts left out: {e:#}");
+            Vec::new()
+        }
+    };
+    let mut overview = usage::overview(&profiles, &usage::cache_dir()?, &posts);
+    if args.no_account {
+        for profile in &mut overview.profiles {
+            profile.account = None;
+        }
+    }
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&overview)?);
+        return Ok(());
+    }
+    println!(
+        "{}",
+        render::overview(&overview, &render::Style::for_stdout())
+    );
+    if overview.profiles.iter().all(|p| p.report.is_none()) {
+        bail!("no usage could be read");
+    }
+    Ok(())
+}
+
+fn run_profiles(args: &Args, settings: &UsageSettings) -> Result<()> {
+    let profiles = selected_profiles(args, settings)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&profiles)?);
+        return Ok(());
+    }
+    if profiles.is_empty() {
+        println!("no Codex or Claude sign-in found");
+    }
+    for profile in &profiles {
+        println!(
+            "{:<7} {:<16} {}",
+            profile.provider.id(),
+            profile.name,
+            profile.home.display()
+        );
+    }
+    Ok(())
+}
+
 fn run(args: &Args) -> Result<()> {
     let env_file = match &args.env_file {
         Some(path) => path.clone(),
@@ -200,6 +344,10 @@ fn run(args: &Args) -> Result<()> {
     debug!("settings from {}", env_file.display());
     match args.command {
         Command::Watch => run_watch(args, &Config::from_env_file(&env_file)?),
+        Command::Usage => run_usage(args, &UsageSettings::from_env_file(&env_file)?),
+        Command::Profiles => {
+            run_profiles(args, &UsageSettings::from_env_file(&env_file)?)
+        }
     }
 }
 
@@ -272,12 +420,47 @@ mod tests {
         assert_eq!(a.env_file, Some(PathBuf::from("/y")));
         assert!(matches!(parse(&["--help"]), Ok(Parsed::Help)));
         assert!(matches!(
-            parse(&["watch", "--version"]),
+            parse(&["usage", "--version"]),
             Ok(Parsed::Version)
         ));
         assert!(matches!(parse(&["-V"]), Ok(Parsed::Version)));
         assert!(args(&["--once", "--daemon"]).is_err());
         assert!(args(&["--env-file"]).is_err());
         assert!(args(&["--bogus"]).is_err());
+    }
+
+    #[test]
+    fn parses_subcommands() {
+        let a = args(&["usage", "--json"]).unwrap().unwrap();
+        assert!(a.command == Command::Usage && a.json);
+        assert!(args(&["usage", "--verbose"]).unwrap().unwrap().verbose);
+        assert!(args(&["usage", "--daemon"]).is_err());
+        assert!(args(&["tray"]).is_err());
+        assert!(args(&["watch", "--json"]).is_err());
+        assert!(args(&["watch", "--provider", "codex"]).is_err());
+        assert!(args(&["profiles", "--profile", "codex:/x"]).is_err());
+        let a = args(&[
+            "usage",
+            "--provider",
+            "claude",
+            "--provider",
+            "claude",
+            "--profile",
+            "codex:work=/x/.codex-work",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(a.providers, vec![Provider::Claude]);
+        assert_eq!(a.profiles[0].name, "work");
+        assert!(args(&["usage", "--provider", "gemini"]).is_err());
+        assert!(args(&["usage", "--profile"]).is_err());
+        let a = args(&["usage", "--no-account"]).unwrap().unwrap();
+        assert!(a.command == Command::Usage && a.no_account);
+        assert!(args(&["profiles", "--no-account"]).is_err());
+        assert!(args(&["watch", "--no-account"]).is_err());
+
+        let a = args(&["profiles", "--json"]).unwrap().unwrap();
+        assert!(a.command == Command::Profiles && a.json);
+        assert!(args(&["status"]).is_err());
     }
 }
