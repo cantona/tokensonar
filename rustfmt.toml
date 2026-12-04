@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Su Kang Yin <paradyse@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
+edition = "2024"
+style_edition = "2024"
+max_width = 90
+tab_spaces = 4
+hard_tabs = false
+use_small_heuristics = "Default"
+reorder_imports = true
+reorder_modules = true

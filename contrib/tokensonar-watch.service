@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Su Kang Yin <paradyse@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+[Unit]
+Description=Check X for Codex and Claude reset posts and email them
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.cargo/bin/tokensonar watch --once --env-file %h/.config/tokensonar/config.env
