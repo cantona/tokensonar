@@ -1,0 +1,15 @@
+{
+  "uuid": "tokensonar@cantona.github.io",
+  "name": "Token Sonar",
+  "description": "Codex and Claude usage limits in the top bar: a gauge per sign-in, reset countdowns, pace and projection, banked resets, extra usage and the latest reset post. Data comes from the tokensonar command-line tool.",
+  "shell-version": [
+    "47",
+    "48",
+    "49",
+    "50",
+    "51"
+  ],
+  "url": "https://github.com/cantona/tokensonar",
+  "version-name": "0.1.0",
+  "settings-schema": "org.gnome.shell.extensions.tokensonar"
+}

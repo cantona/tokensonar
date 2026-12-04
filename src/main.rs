@@ -60,7 +60,8 @@ Usage:
 Common options: [--env-file PATH] [--verbose]
 
 Shows Codex and Claude usage limits, and watches X accounts for news about
-limit resets (banked and global), reporting them by email.
+limit resets (banked and global), reporting them by email. The GNOME top-bar
+extension reads `tokensonar usage --json`.
 
 Commands:
   watch             check the WATCH accounts on X and email reset posts (default)

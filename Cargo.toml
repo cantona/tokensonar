@@ -5,7 +5,7 @@ name = "tokensonar"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Codex and Claude usage limits on the command line"
+description = "Codex and Claude usage limits on the command line and in the GNOME top bar"
 license = "GPL-2.0-or-later"
 repository = "https://github.com/cantona/tokensonar"
 
@@ -20,3 +20,11 @@ ureq = "3"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+# The extension starts the binary on every refresh: a small, fully optimized
+# binary starts faster. Unwinding stays on, since a panicking profile fetch is
+# caught and reported instead of taking the others down.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

@@ -52,7 +52,7 @@ impl State {
     }
 }
 
-/// The newest reset post that was delivered, for `usage`.
+/// The newest reset post that was delivered, for `usage` and the GNOME extension.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastMatch {
     pub provider: Provider,
@@ -109,7 +109,7 @@ impl StateStore {
     }
 
     /// Holds `<state>.lock` until the returned file is dropped. A second
-    /// watcher (a manual run next to the timer, or the timer next to a
+    /// watcher (the timer next to "Check Now", or the timer next to a
     /// daemon) waits here instead of mailing the same post twice.
     pub fn lock(&self) -> Result<File> {
         self.create_parent()?;

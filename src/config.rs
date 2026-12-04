@@ -164,8 +164,8 @@ fn parse_watch(raw: &str) -> Result<Vec<WatchTarget>> {
 pub struct Config {
     pub x_bearer_token: String,
     pub watch: Vec<WatchTarget>,
-    /// Off: posts are still read and recorded in the state file, but no mail
-    /// goes out.
+    /// Off: posts are still read and recorded, for the extension's popup and
+    /// desktop notification, but no mail goes out.
     pub mail_enabled: bool,
     pub transport: Transport,
     pub sendmail_command: String,
@@ -373,7 +373,7 @@ impl Config {
 
     pub fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Result<Self> {
         let env = Lookup { get };
-        // With email off no mail setting is used, so a stale or
+        // With email off the mail rows are hidden in Settings, so a stale or
         // broken value there must not stop the watcher.
         let mail_enabled = env.bool("MAIL_ENABLED", true)?;
         let mail_get = |name: &str| {

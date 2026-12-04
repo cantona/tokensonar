@@ -1,0 +1,168 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-FileCopyrightText: 2026 Su Kang Yin <paradyse@gmail.com> -->
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<schemalist>
+  <schema id="org.gnome.shell.extensions.tokensonar" path="/org/gnome/shell/extensions/tokensonar/">
+
+    <!-- What to show -->
+    <key name="providers" type="as">
+      <default>['codex', 'claude']</default>
+      <summary>Providers whose detected sign-ins are shown</summary>
+      <description>Used when "profiles" is empty: every detected sign-in of these providers is shown.</description>
+    </key>
+    <key name="profiles" type="as">
+      <default>[]</default>
+      <summary>Sign-ins to show, as PROVIDER:PATH or PROVIDER:NAME=PATH</summary>
+      <description>Empty shows the detected sign-ins of the enabled providers.</description>
+    </key>
+    <key name="selected-profiles" type="as">
+      <default>[]</default>
+      <summary>Per provider, the profile whose details its popup shows, as PROVIDER:PATH</summary>
+    </key>
+    <key name="popup-shortcut" type="as">
+      <default>[]</default>
+      <summary>Keyboard shortcut that opens the first popup, or closes the open one</summary>
+    </key>
+
+    <!-- Panel elements -->
+    <key name="icon-style" type="s">
+      <choices>
+        <choice value="color"/>
+        <choice value="mono"/>
+      </choices>
+      <default>"color"</default>
+      <summary>Provider icons in colour, or in the panel's text colour</summary>
+    </key>
+    <key name="show-icon" type="b">
+      <default>false</default>
+      <summary>Show the provider icon in the panel</summary>
+      <description>With both providers in the panel, or several sign-ins of one, the icons are always shown.</description>
+    </key>
+    <key name="gauge-style" type="s">
+      <choices>
+        <choice value="ring"/>
+        <choice value="bar"/>
+        <choice value="none"/>
+      </choices>
+      <default>"ring"</default>
+      <summary>Usage gauge in the panel</summary>
+    </key>
+    <key name="show-percentage" type="b">
+      <default>true</default>
+      <summary>Show the usage percentage in the panel</summary>
+    </key>
+    <key name="show-reset" type="b">
+      <default>true</default>
+      <summary>Show the time until reset in the panel</summary>
+    </key>
+    <key name="show-plan" type="b">
+      <default>false</default>
+      <summary>Show the plan in the panel</summary>
+    </key>
+    <key name="show-usage-left" type="b">
+      <default>false</default>
+      <summary>Percentages show how much is left instead of how much is used</summary>
+      <description>Gauges and bars always fill with what is used.</description>
+    </key>
+
+    <!-- Which windows the panel shows -->
+    <key name="panel-windows" type="s">
+      <choices>
+        <choice value="headline"/>
+        <choice value="all"/>
+        <choice value="short"/>
+        <choice value="long"/>
+      </choices>
+      <default>"headline"</default>
+      <summary>Usage windows shown in the panel</summary>
+      <description>For each profile. headline: the most used window; all: every window side by side; short: the 5-hour window; long: the weekly window.</description>
+    </key>
+
+    <!-- Panel position -->
+    <key name="panel-box" type="s">
+      <choices>
+        <choice value="left"/>
+        <choice value="center"/>
+        <choice value="right"/>
+      </choices>
+      <default>"right"</default>
+      <summary>Top bar section of the indicator</summary>
+    </key>
+    <key name="panel-index" type="i">
+      <range min="0" max="20"/>
+      <default>0</default>
+      <summary>Position within the top bar section, 0 is first</summary>
+    </key>
+
+    <!-- Data -->
+    <key name="refresh-interval" type="i">
+      <range min="60" max="3600"/>
+      <default>300</default>
+      <summary>Seconds between usage refreshes</summary>
+    </key>
+    <key name="binary-path" type="s">
+      <default>""</default>
+      <summary>Path of tokensonar; empty searches PATH, ~/.cargo/bin and ~/.local/bin</summary>
+    </key>
+    <key name="config-file" type="s">
+      <default>""</default>
+      <summary>tokensonar settings file; empty uses ~/.config/tokensonar/config.env</summary>
+    </key>
+    <key name="reset-post-providers" type="as">
+      <default>['codex', 'claude']</default>
+      <summary>Popups that show the latest reset post</summary>
+    </key>
+    <key name="announced-posts" type="as">
+      <default>[]</default>
+      <summary>Last reset post announced per provider, as provider:id</summary>
+    </key>
+    <key name="prefs-page" type="s">
+      <default>""</default>
+      <summary>Settings page to show next; the Settings window clears it</summary>
+    </key>
+    <key name="notify-new-posts" type="b">
+      <default>true</default>
+      <summary>Show a notification for a new reset post</summary>
+    </key>
+
+    <!-- Appearance -->
+    <key name="show-account" type="b">
+      <default>true</default>
+      <summary>Show the signed-in account's name in the popup</summary>
+    </key>
+    <key name="show-pace-marker" type="b">
+      <default>true</default>
+      <summary>Show the pace marker on the popup meters</summary>
+    </key>
+    <key name="show-pace-dot" type="b">
+      <default>true</default>
+      <summary>Show a dot next to a gauge whose pace heads for the warning or critical level</summary>
+    </key>
+    <key name="panel-gauge-size" type="i">
+      <range min="10" max="32"/>
+      <default>16</default>
+      <summary>Size of the panel gauge in pixels</summary>
+    </key>
+    <key name="popup-width" type="i">
+      <range min="280" max="560"/>
+      <default>340</default>
+      <summary>Width of the popup in pixels</summary>
+    </key>
+    <key name="color-ok" type="s">
+      <default>"#33d17a"</default>
+      <summary>Colour for normal usage</summary>
+    </key>
+    <key name="color-warn" type="s">
+      <default>"#ff7800"</default>
+      <summary>Colour for warning usage</summary>
+    </key>
+    <key name="color-crit" type="s">
+      <default>"#e01b24"</default>
+      <summary>Colour for critical usage</summary>
+    </key>
+    <key name="color-track" type="s">
+      <default>"rgba(128,128,128,0.3)"</default>
+      <summary>Colour of the unfilled part of gauges and meters</summary>
+    </key>
+  </schema>
+</schemalist>

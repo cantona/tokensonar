@@ -1,0 +1,228 @@
+/* SPDX-FileCopyrightText: 2026 Su Kang Yin <paradyse@gmail.com> */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+
+/* Level colours come from the settings and are applied in extension.js. */
+
+.cs-subtitle, .cs-caption, .cs-panel-reset, .cs-panel-wtag, .cs-panel-plan,
+.cs-updated, .cs-section, .cs-kv-key, .cs-dim {
+    color: rgba(128, 128, 128, 1.0);
+}
+
+/* ===== panel ===== */
+.cs-panel {
+    spacing: 5px;
+    padding: 0 4px;
+}
+.cs-panel-group, .cs-panel-gauge {
+    spacing: 5px;
+}
+.cs-panel-icon {
+    /* the size GNOME uses for top-bar status icons */
+    icon-size: 1.091em;
+}
+.cs-panel-divider {
+    width: 1px;
+    height: 14px;
+    margin: 0 4px;
+    background-color: rgba(128, 128, 128, 0.5);
+}
+.cs-panel-wtag, .cs-panel-plan {
+    font-size: 8pt;
+    font-weight: bold;
+}
+.cs-panel-bar {
+    border-radius: 99px;
+}
+.cs-panel-pct {
+    font-weight: bold;
+    font-feature-settings: "tnum";
+}
+.cs-panel-reset {
+    font-size: 9pt;
+    font-feature-settings: "tnum";
+}
+
+/* ===== popup ===== */
+.cs-popup-item {
+    padding: 0;
+}
+.cs-popup-item:hover, .cs-popup-item:active {
+    background-color: transparent;
+}
+.cs-popup {
+    padding: 8px 10px;
+}
+
+/* profile switcher */
+.cs-switcher {
+    spacing: 4px;
+    padding: 3px;
+    margin-bottom: 10px;
+    border-radius: 10px;
+    background-color: rgba(128, 128, 128, 0.15);
+}
+.cs-pill {
+    padding: 4px 6px;
+    border-radius: 8px;
+    font-size: 9pt;
+}
+.cs-pill:hover {
+    background-color: rgba(128, 128, 128, 0.2);
+}
+.cs-pill:checked {
+    background-color: rgba(128, 128, 128, 0.4);
+    font-weight: bold;
+}
+.cs-pill-box {
+    spacing: 6px;
+}
+.cs-pill-icon {
+    icon-size: 14px;
+}
+.cs-pill-value {
+    font-weight: bold;
+    font-size: 10pt;
+    font-feature-settings: "tnum";
+}
+
+.cs-header {
+    spacing: 11px;
+    border-bottom: 1px solid rgba(128, 128, 128, 0.5);
+    /* St leaves a bottom-only border unpainted without this. */
+    border-color: rgba(128, 128, 128, 0.5);
+    padding-bottom: 10px;
+    margin-bottom: 4px;
+}
+.cs-logo {
+    icon-size: 36px;
+}
+.cs-title {
+    font-weight: bold;
+    font-size: 12pt;
+}
+.cs-titles {
+    spacing: 1px;
+}
+.cs-account {
+    font-size: 10.5pt;
+}
+.cs-subtitle, .cs-caption, .cs-updated, .cs-error {
+    font-size: 10pt;
+}
+.cs-badge {
+    font-size: 9pt;
+    font-weight: bold;
+    padding: 2px 8px;
+    border-radius: 99px;
+    border: 1px solid rgba(255, 120, 0, 0.6);
+    background-color: rgba(255, 120, 0, 0.15);
+    color: #ffa348;
+}
+
+.cs-error {
+    color: #ff6b6b;
+    margin-top: 6px;
+}
+
+.cs-section {
+    font-size: 8pt;
+    font-weight: bold;
+    margin-top: 10px;
+    margin-bottom: 4px;
+}
+.cs-section-divider {
+    border-top: 1px solid rgba(128, 128, 128, 0.5);
+    padding-top: 10px;
+}
+
+.cs-meters {
+    spacing: 10px;
+}
+.cs-meter {
+    spacing: 3px;
+}
+.cs-meter-name {
+    font-size: 11pt;
+}
+.cs-meter-pct {
+    font-weight: bold;
+    font-feature-settings: "tnum";
+}
+.cs-meter-bar {
+    height: 12px;
+}
+
+.cs-kv {
+    margin-top: 10px;
+    margin-bottom: 4px;
+}
+.cs-kv-key, .cs-kv-value {
+    font-size: 10pt;
+}
+.cs-kv-value {
+    font-weight: bold;
+}
+
+.cs-post {
+    padding: 4px 0;
+    border-radius: 8px;
+    text-align: left;
+}
+.cs-post:hover {
+    background-color: rgba(128, 128, 128, 0.15);
+}
+.cs-post-title {
+    font-weight: bold;
+    font-size: 10pt;
+}
+
+.cs-actions {
+    border-top: 1px solid rgba(128, 128, 128, 0.5);
+    margin-top: 10px;
+    padding-top: 12px;
+}
+.cs-primary {
+    padding: 9px 12px;
+    border-radius: 8px;
+    font-weight: bold;
+    color: #ffffff;
+    background-color: #3584e4;
+}
+.cs-primary:hover, .cs-primary:focus {
+    background-color: #4a90e9;
+}
+
+.cs-secondary {
+    margin-top: 8px;
+    padding: 7px 12px;
+    border-radius: 8px;
+    font-weight: bold;
+    background-color: rgba(128, 128, 128, 0.25);
+}
+.cs-secondary:hover, .cs-secondary:focus {
+    background-color: rgba(128, 128, 128, 0.4);
+}
+
+.cs-footer {
+    spacing: 4px;
+    border-top: 1px solid rgba(128, 128, 128, 0.5);
+    margin-top: 12px;
+    padding-top: 8px;
+}
+.cs-link {
+    font-size: 9pt;
+    font-weight: bold;
+    color: #78aeed;
+    padding: 2px 6px;
+    border-radius: 6px;
+}
+.cs-link:hover {
+    background-color: rgba(120, 174, 237, 0.15);
+}
+
+/* ===== pace dot ===== */
+.cs-meter-dot {
+    width: 8px;
+    height: 8px;
+    margin-right: 6px;
+}
