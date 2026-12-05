@@ -20,8 +20,9 @@ What changed in each release of Token Sonar.
   `--dry-run` and `--test-email`.
 - `tokensonar --version`.
 - GNOME Shell extension (47 to 51): one top-bar item per provider, with a
-  usage gauge and a pace dot that turns amber or red when the current pace
-  heads for the limit before the reset. The popup has a meter per window,
+  usage gauge and a pace dot that turns amber when the current pace heads
+  for the limit, and red when it would lock you out for a real stretch
+  before the reset. The popup has a meter per window,
   the account, plan, banked resets, credits or extra usage, the latest reset
   post, and a switch between sign-ins.
 - A Settings window that sets everything up without the command line:

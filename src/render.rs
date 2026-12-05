@@ -181,9 +181,26 @@ fn window_section<Tz: TimeZone>(
             )
         }));
     }
-    match (window.runs_out_in_seconds, window.projected_percent) {
+    let just_before_reset = |secs: i64| {
+        window.resets_at.is_some_and(|at| {
+            (at - now).num_seconds() - secs < crate::usage::MIN_LOCKOUT_SECS
+        })
+    };
+    // At the limit there is no pace left to tell; the bar says it all.
+    let pace = if window.used_percent >= 100.0 {
+        (None, None)
+    } else {
+        (window.runs_out_in_seconds, window.projected_percent)
+    };
+    match pace {
+        // A countdown only when running out leaves a wait before the reset;
+        // the colour comes from the pace level.
+        (Some(secs), _) if just_before_reset(secs) => notes.push(style.level(
+            window.projected_level,
+            "on pace to run out just before reset",
+        )),
         (Some(secs), _) => notes.push(style.level(
-            Level::Crit,
+            window.projected_level,
             &format!(
                 "out in ~{} at this rate",
                 format_duration(chrono::Duration::seconds(secs))
@@ -196,7 +213,7 @@ fn window_section<Tz: TimeZone>(
                 level => style.level(level, &text),
             })
         }
-        (None, None) => {}
+        _ => {}
     }
     if !notes.is_empty() {
         out.push_str(&format!("  {}\n", notes.join(&style.dim(" · "))));
@@ -504,6 +521,59 @@ mod tests {
     }
 
     #[test]
+    fn running_out_just_before_reset_is_not_a_countdown() {
+        let zone = FixedOffset::east_opt(0).unwrap();
+        let now = at("2026-12-04T07:00:00Z");
+        let mut out = String::new();
+        // 3 of 5 hours gone at 61%: out about 5 minutes before the reset.
+        let close = WindowView {
+            projected_level: Level::Warn,
+            ..window("5h", 61.0, "2026-12-04T09:00:00Z", Some(101.7), Some(6905))
+        };
+        window_section(&mut out, &PLAIN, Provider::Claude, &close, now, &zone);
+        assert!(
+            out.contains("on pace to run out just before reset"),
+            "{out}"
+        );
+        assert!(!out.contains("out in ~"), "{out}");
+        // 5 of 7 days gone at 75%: out 8 hours before the reset, under a
+        // tenth of the week, so amber, with a countdown in amber.
+        let colour = Style {
+            color: true,
+            bar_width: 20,
+        };
+        let mut out = String::new();
+        let early = WindowView {
+            window_seconds: 7 * 86400,
+            projected_level: Level::Warn,
+            ..window(
+                "7d",
+                75.0,
+                "2026-12-06T07:00:00Z",
+                Some(105.0),
+                Some(144_000),
+            )
+        };
+        window_section(&mut out, &colour, Provider::Claude, &early, now, &zone);
+        assert!(
+            out.contains("\x1b[33mout in ~1d 16h at this rate\x1b[0m"),
+            "{out:?}"
+        );
+        assert!(!out.contains("just before reset"), "{out}");
+        // Already at the limit: no pace caption at all.
+        let mut out = String::new();
+        let full = WindowView {
+            projected_level: Level::Crit,
+            ..window("5h", 100.0, "2026-12-04T07:20:00Z", Some(140.0), Some(0))
+        };
+        window_section(&mut out, &PLAIN, Provider::Claude, &full, now, &zone);
+        assert!(
+            !out.contains("just before reset") && !out.contains("out in"),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn renders_a_claude_profile() {
         let zone = FixedOffset::east_opt(5 * 3600).unwrap();
         let now = at("2026-12-04T07:00:00Z");
@@ -526,13 +596,16 @@ mod tests {
             live_error: Some("rate limited".into()),
             windows: vec![
                 window("5h", 35.0, "2026-12-04T12:00:00Z", Some(61.0), None),
-                window(
-                    "Weekly · Opus",
-                    80.0,
-                    "2026-12-10T04:00:00Z",
-                    None,
-                    Some(3600),
-                ),
+                WindowView {
+                    projected_level: Level::Crit,
+                    ..window(
+                        "Weekly · Opus",
+                        80.0,
+                        "2026-12-10T04:00:00Z",
+                        None,
+                        Some(3600),
+                    )
+                },
             ],
             headline: Some(1),
             latest_reset_post: None,

@@ -14,8 +14,8 @@ import {configPath, findBinary} from './shared.js';
 
 const COLOR_KEYS = [
     ['color-ok', 'Normal', 'Under 70% used; a pace that stays under 80% by reset'],
-    ['color-warn', 'Warning', '70% used; the pace dot: on track for 80% by reset'],
-    ['color-crit', 'Critical', '90% used or limit reached; the pace dot: on track to run out'],
+    ['color-warn', 'Warning', '70% used; the pace dot: on track for 80%, or to run out just before reset'],
+    ['color-crit', 'Critical', '90% used or limit reached; the pace dot: runs out with a long wait for the reset'],
     ['color-track', 'Track', 'The unfilled part of gauges and meters'],
 ];
 

@@ -3,7 +3,7 @@
 
 // Token Sonar: Codex and Claude usage limits in the GNOME top bar.
 //
-// All data comes from `tokensonar usage --json` (schema 3, the Rust tool);
+// All data comes from `tokensonar usage --json` (schema 4, the Rust tool);
 // this file only draws it. Each entry of `profiles` is one sign-in:
 // {provider, name, home, sign_in{argv, env}, report | error{kind, message}}.
 // A report has windows[].{label, used_percent, window_seconds, resets_at,
@@ -35,7 +35,10 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 import {alertsStatus, configPath, findBinary, readEnv, toolError} from './shared.js';
 
-const SUPPORTED_SCHEMA = 3;
+const SUPPORTED_SCHEMA = 4;
+// Running out this close to the reset reads as "just before reset", the
+// same as the terminal report.
+const JUST_BEFORE_RESET_SECONDS = 1800;
 // A popup opened on data older than this refreshes it first.
 const STALE_SECONDS = 60;
 // Captions count in seconds once a reset is this close.
@@ -114,6 +117,15 @@ function hexColor([r, g, b]) {
 }
 
 const LEVEL_RANK = {ok: 0, warn: 1, crit: 2};
+
+// Seconds between running out at this pace and the reset; Infinity when
+// either is unknown.
+function lockedOutFor(window, nowMs, elapsedSinceReport) {
+    if (window.runs_out_in_seconds === null || !window.resets_at)
+        return Infinity;
+    const untilReset = (Date.parse(window.resets_at) - nowMs) / 1000 + elapsedSinceReport;
+    return untilReset - window.runs_out_in_seconds;
+}
 
 // The pace level, when the pace is heading somewhere worse than usage now.
 function paceWarning(window) {
@@ -512,7 +524,14 @@ class Meter {
         if (reset)
             parts.push(GLib.markup_escape_text(reset, -1));
         let pace = null;
-        if (window.runs_out_in_seconds !== null)
+        // A countdown only when running out leaves a wait before the reset;
+        // the colour (amber or red) comes from the pace level.
+        // At the limit there is no pace left to tell.
+        if (window.used_percent >= 100)
+            pace = null;
+        else if (window.runs_out_in_seconds !== null && lockedOutFor(window, nowMs, elapsedSinceReport) < JUST_BEFORE_RESET_SECONDS)
+            pace = 'on pace to run out just before reset';
+        else if (window.runs_out_in_seconds !== null)
             pace = `runs out in ~${formatDuration(window.runs_out_in_seconds - elapsedSinceReport)}`;
         else if (window.projected_percent !== null)
             pace = `on track for ~${Math.round(window.projected_percent)}% by reset`;

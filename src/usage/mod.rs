@@ -19,7 +19,7 @@ use crate::provider::Provider;
 use crate::state::LastMatch;
 
 /// `usage --json` changes this when a field changes meaning.
-pub const SCHEMA: u32 = 3;
+pub const SCHEMA: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Window {
@@ -82,7 +82,34 @@ impl Window {
             (100.0 - self.used_percent).max(0.0) / (self.used_percent / elapsed);
         Some(chrono::Duration::seconds(seconds as i64))
     }
+
+    /// How long the limit would hold between running out and the reset.
+    fn locked_out_for(&self, now: DateTime<Utc>) -> Option<chrono::Duration> {
+        Some(self.remaining(now)? - self.runs_out_in(now)?)
+    }
+
+    /// Usage now, made worse by where the pace leads. Running out is red only
+    /// when it costs a real stretch of the window; just before the reset it
+    /// is amber.
+    pub fn pace_level(&self, now: DateTime<Utc>) -> Level {
+        let now_level = level(self.used_percent, self.used_percent >= 100.0);
+        let long_wait = MIN_LOCKOUT_SECS.max(self.window_seconds as i64 / 10);
+        let pace = if self
+            .locked_out_for(now)
+            .is_some_and(|d| d.num_seconds() >= long_wait)
+        {
+            Level::Crit
+        } else if self.projected_percent(now).is_some_and(|p| p >= 80.0) {
+            Level::Warn
+        } else {
+            Level::Ok
+        };
+        now_level.max(pace)
+    }
 }
+
+/// The shortest lock-out before reset that turns a pace red.
+pub(crate) const MIN_LOCKOUT_SECS: i64 = 1800;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -92,14 +119,11 @@ pub enum Level {
     Crit,
 }
 
-/// The worse of usage now and usage projected at reset, so a fast burn turns
-/// amber before the window is actually close to full. With no projection it
-/// rates usage now alone.
-pub fn level(used: f64, projected: Option<f64>, limit_reached: bool) -> Level {
-    let worst = used.max(projected.unwrap_or(0.0));
-    if limit_reached || used >= 90.0 || worst >= 100.0 {
+/// How full a window is now.
+pub fn level(used: f64, limit_reached: bool) -> Level {
+    if limit_reached || used >= 90.0 {
         Level::Crit
-    } else if used >= 70.0 || worst >= 80.0 {
+    } else if used >= 70.0 {
         Level::Warn
     } else {
         Level::Ok
@@ -233,8 +257,9 @@ pub struct WindowView {
     pub runs_out_in_seconds: Option<i64>,
     /// How full the window is now: what the bars are coloured by.
     pub level: Level,
-    /// The worse of now and the projection at reset: what a warning about
-    /// the pace is coloured by. Early in a window it can be red at 14% used.
+    /// Usage now made worse by the pace: what a warning about the pace is
+    /// coloured by. Red means running out with a real wait before the reset,
+    /// so early in a window it can be red at 30% used.
     pub projected_level: Level,
 }
 
@@ -263,8 +288,6 @@ pub fn report(
         .windows
         .iter()
         .map(|w| {
-            let projected = w.projected_percent(now);
-            let reached = w.used_percent >= 100.0;
             let with_severity =
                 |computed: Level| w.severity.map_or(computed, |s| s.max(computed));
             WindowView {
@@ -273,10 +296,10 @@ pub fn report(
                 window_seconds: w.window_seconds,
                 resets_at: w.resets_at,
                 pace_percent: w.pace_percent(now),
-                projected_percent: projected,
+                projected_percent: w.projected_percent(now),
                 runs_out_in_seconds: w.runs_out_in(now).map(|d| d.num_seconds()),
-                level: with_severity(level(w.used_percent, None, reached)),
-                projected_level: with_severity(level(w.used_percent, projected, reached)),
+                level: with_severity(level(w.used_percent, w.used_percent >= 100.0)),
+                projected_level: with_severity(w.pace_level(now)),
             }
         })
         .collect();
@@ -665,12 +688,34 @@ pub(crate) mod tests {
 
     #[test]
     fn levels() {
-        assert_eq!(level(10.0, None, false), Level::Ok);
-        assert_eq!(level(10.0, Some(85.0), false), Level::Warn);
-        assert_eq!(level(10.0, Some(120.0), false), Level::Crit);
-        assert_eq!(level(75.0, None, false), Level::Warn);
-        assert_eq!(level(95.0, None, false), Level::Crit);
-        assert_eq!(level(1.0, None, true), Level::Crit);
+        assert_eq!(level(10.0, false), Level::Ok);
+        assert_eq!(level(75.0, false), Level::Warn);
+        assert_eq!(level(95.0, false), Level::Crit);
+        assert_eq!(level(1.0, true), Level::Crit);
+    }
+
+    #[test]
+    fn pace_is_red_only_for_a_real_lock_out() {
+        let week = 604_800;
+        // Half the week gone at 85%: projects to 170% and runs out with
+        // almost three days to wait.
+        let w = window(85.0, week, week as i64);
+        assert_eq!(w.pace_level(at(week as i64 / 2)), Level::Crit);
+        // Projects to 106%: runs out about nine hours early, under a tenth of
+        // the week, so amber.
+        let w = window(53.0, week, week as i64);
+        assert_eq!(w.pace_level(at(week as i64 / 2)), Level::Warn);
+        // 5-hour window, 3 hours in at 70%: runs out ~43 minutes early.
+        let w = window(70.0, 18_000, 18_000);
+        assert_eq!(w.pace_level(at(10_800)), Level::Crit);
+        // 3 hours in at 61%: runs out ~5 minutes early, so amber.
+        let w = window(61.0, 18_000, 18_000);
+        assert_eq!(w.pace_level(at(10_800)), Level::Warn);
+        // Usage now still counts: 92% is red whatever the pace.
+        let w = window(92.0, week, week as i64);
+        assert_eq!(w.pace_level(at(week as i64 - 60)), Level::Crit);
+        let w = window(10.0, week, week as i64);
+        assert_eq!(w.pace_level(at(week as i64 / 2)), Level::Ok);
     }
 
     #[test]
@@ -691,10 +736,10 @@ pub(crate) mod tests {
 
     #[test]
     fn bars_follow_usage_and_warnings_follow_the_pace() {
-        // 15% used a seventh into the window projects to 105%.
+        // 30% used a day into the week projects to 210%.
         let mut usage = Usage::new(Source::Live, at(0));
-        usage.windows = vec![window(15.0, 7000, 7000)];
-        let r = report(usage, None, at(1000));
+        usage.windows = vec![window(30.0, 604_800, 604_800)];
+        let r = report(usage, None, at(86_400));
         assert_eq!(r.windows[0].level, Level::Ok);
         assert_eq!(r.windows[0].projected_level, Level::Crit);
     }
