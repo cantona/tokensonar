@@ -1,0 +1,21 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Token Sonar
+Upstream-Contact: Su Kang Yin <paradyse@gmail.com>
+Source: https://github.com/cantona/tokensonar
+Comment: The binary links Rust crates under their own licenses (MIT,
+ Apache-2.0, BSD-3-Clause, ISC, Unicode-3.0, Zlib, CDLA-Permissive-2.0, 0BSD,
+ Unlicense); their texts are in THIRD_PARTY_NOTICES.md in this directory.
+ ring is under Apache-2.0 AND ISC; Apache-2.0 is compatible with version 3
+ of the GPL but not version 2, so the binary as a whole is distributed
+ under the GPL version 3 or later.
+
+Files: *
+Copyright: 2026 Su Kang Yin
+License: GPL-2+
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License as published by the Free
+ Software Foundation; either version 2 of the License, or (at your option)
+ any later version.
+ .
+ On Debian systems, the full text of the GNU General Public License
+ version 2 is in /usr/share/common-licenses/GPL-2.

@@ -8,6 +8,11 @@ rust-version = "1.89"
 description = "Codex and Claude usage limits on the command line and in the GNOME top bar"
 license = "GPL-2.0-or-later"
 repository = "https://github.com/cantona/tokensonar"
+keywords = ["claude", "codex", "rate-limit", "gnome-shell", "token-usage"]
+categories = ["command-line-utilities", "development-tools", "visualization"]
+# The extension is installed from the .deb or a checkout, never from the
+# crate.
+exclude = ["/debian", "/scripts", "/gnome-extension", "/.gitignore"]
 
 [dependencies]
 anyhow = "1.0.105"
@@ -28,3 +33,28 @@ tempfile = "3.27.0"
 lto = true
 codegen-units = 1
 strip = true
+
+[package.metadata.deb]
+maintainer = "Su Kang Yin <paradyse@gmail.com>"
+section = "utils"
+priority = "optional"
+depends = "$auto"
+recommends = "gnome-shell (>= 47)"
+changelog = "debian/changelog"
+extended-description = """\
+Shows how much of each Codex and Claude usage window is used, when it resets \
+and whether the current pace will run out before then. The GNOME Shell \
+extension draws the same report in the top bar, one gauge per sign-in. \
+Optionally watches X accounts for posts about limit resets and emails them."""
+assets = [
+    ["target/release/tokensonar", "usr/bin/", "755"],
+    ["gnome-extension/*.js", "usr/share/gnome-shell/extensions/tokensonar@cantona.github.io/", "644"],
+    ["gnome-extension/metadata.json", "usr/share/gnome-shell/extensions/tokensonar@cantona.github.io/", "644"],
+    ["gnome-extension/stylesheet.css", "usr/share/gnome-shell/extensions/tokensonar@cantona.github.io/", "644"],
+    ["gnome-extension/icons/*", "usr/share/gnome-shell/extensions/tokensonar@cantona.github.io/icons/", "644"],
+    ["gnome-extension/schemas/*.gschema.xml", "usr/share/glib-2.0/schemas/", "644"],
+    ["CHANGELOG.md", "usr/share/doc/tokensonar/", "644"],
+    ["config.env.example", "usr/share/doc/tokensonar/", "644"],
+    ["THIRD_PARTY_NOTICES.md", "usr/share/doc/tokensonar/", "644"],
+    ["debian/copyright", "usr/share/doc/tokensonar/copyright", "644"],
+]
