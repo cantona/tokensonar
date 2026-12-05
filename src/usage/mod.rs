@@ -3,6 +3,7 @@
 
 pub mod claude;
 pub mod codex;
+pub mod files;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -13,6 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::config::{expand_home, xdg_dir};
 use crate::provider::Provider;
@@ -157,8 +159,16 @@ pub struct Spend {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Source {
     Live,
-    SessionLog { path: PathBuf },
-    Cache { saved_at: DateTime<Utc> },
+    SessionLog {
+        path: PathBuf,
+    },
+    Cache {
+        saved_at: DateTime<Utc>,
+    },
+    /// A usage file a script or proxy keeps up to date.
+    File {
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -230,8 +240,17 @@ pub fn error_kind(error: &anyhow::Error) -> ErrorKind {
 }
 
 pub(crate) fn http_agent() -> ureq::Agent {
+    agent(Duration::from_secs(20))
+}
+
+/// For a token renewal, which holds the credentials lock while it waits.
+pub(crate) fn renewal_agent() -> ureq::Agent {
+    agent(files::RENEWAL_TIMEOUT)
+}
+
+fn agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(20)))
+        .timeout_global(Some(timeout))
         .http_status_as_error(false)
         .user_agent(concat!("tokensonar/", env!("CARGO_PKG_VERSION")))
         .build()
@@ -243,6 +262,17 @@ pub(crate) fn network_error(host: &str, error: ureq::Error) -> anyhow::Error {
         ErrorKind::Network,
         format!("connecting to {host} failed: {error}"),
     )
+}
+
+/// A response body; one cut off on the way is a network failure, not an
+/// answer to parse.
+pub(crate) fn read_body(host: &str, body: &mut ureq::Body) -> Result<String> {
+    body.read_to_string().map_err(|e| {
+        fail(
+            ErrorKind::Network,
+            format!("reading the answer from {host} failed: {e}"),
+        )
+    })
 }
 
 /// A window with everything a display needs, computed at one instant.
@@ -323,12 +353,136 @@ pub fn report(
     }
 }
 
-/// One sign-in of one provider: its config directory.
+/// One sign-in of one provider: its config directory, or a usage file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Profile {
     pub provider: Provider,
     pub name: String,
+    /// The config directory; the file itself for a usage-file profile.
     pub home: PathBuf,
+    /// Read in place of the provider's API; such a profile has no sign-in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_file: Option<PathBuf>,
+    /// Signed in with `tokensonar login`, in tokensonar's own data folder.
+    pub connected: bool,
+}
+
+/// A name `tokensonar login` accepts. Not a provider's id, which names the
+/// provider's own sign-in (`~/.claude` is "claude").
+pub fn is_login_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && Provider::ALL.iter().all(|p| p.id() != name)
+}
+
+/// Whether `home` is a folder `tokensonar login` made for `provider`.
+fn is_connected_home(provider: Provider, home: &Path, root: &Path) -> bool {
+    // Through a symlink or another spelling of the same folder too.
+    let real =
+        |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let home = real(home);
+    home.parent() == Some(real(root).as_path())
+        && home
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix(&format!("{}-", provider.id())))
+            .is_some_and(is_login_name)
+}
+
+/// Where `tokensonar login` keeps its sign-ins, one folder per sign-in
+/// named PROVIDER-NAME.
+pub fn connected_root() -> Result<PathBuf> {
+    Ok(xdg_dir("XDG_DATA_HOME", ".local/share")?.join("tokensonar"))
+}
+
+/// The folder of the sign-in NAME of `provider` made with `tokensonar login`.
+pub fn connected_home(provider: Provider, name: &str) -> Result<PathBuf> {
+    Ok(connected_root()?.join(format!("{}-{name}", provider.id())))
+}
+
+/// A usage file older than this shows as an error, not as old numbers.
+const USAGE_FILE_MAX_AGE_MINUTES: i64 = 30;
+const USAGE_FILE_MAX_SKEW_MINUTES: i64 = 5;
+
+/// Usage from a file in the API's own shape. Its age comes from a top-level
+/// `fetched_at` (RFC 3339), else from the file's modification time, so a
+/// writer that stopped is noticed either way.
+pub fn file_usage(provider: Provider, path: &Path, now: DateTime<Utc>) -> Result<Usage> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("cannot read usage file {}", path.display()))?;
+    let payload: Value = serde_json::from_str(&raw)
+        .with_context(|| format!("usage file {} is not valid JSON", path.display()))?;
+    let fetched_at = match payload.get("fetched_at") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                .map(|t| t.with_timezone(&Utc))
+                .with_context(|| {
+                    format!(
+                        "usage file {}: fetched_at {value} is not an RFC 3339 time",
+                        path.display()
+                    )
+                })?,
+        ),
+    };
+    let updated_at = match fetched_at {
+        Some(at) => at,
+        None => fs::metadata(path)
+            .and_then(|m| m.modified())
+            .map(DateTime::<Utc>::from)
+            .with_context(|| format!("cannot read the age of {}", path.display()))?,
+    };
+    let age = now - updated_at;
+    // A writer whose clock runs ahead would otherwise never go stale.
+    if age < -chrono::Duration::minutes(USAGE_FILE_MAX_SKEW_MINUTES) {
+        bail!(
+            "usage file {} is dated {} in the future; check the clock of what writes it",
+            path.display(),
+            format_duration(-age)
+        );
+    }
+    if age > chrono::Duration::minutes(USAGE_FILE_MAX_AGE_MINUTES) {
+        bail!(
+            "usage file {} is stale: last updated {} ago",
+            path.display(),
+            format_duration(age)
+        );
+    }
+    let source = Source::File {
+        path: path.to_path_buf(),
+    };
+    let usage = match provider {
+        Provider::Claude => claude::parse(&payload, None, updated_at, source),
+        Provider::Codex => codex::parse_live(&payload, updated_at).map(|mut usage| {
+            usage.source = source;
+            usage
+        }),
+    };
+    let usage = usage.with_context(|| format!("usage file {}", path.display()))?;
+    if usage.windows.is_empty()
+        && usage.spend.is_none()
+        && usage.credits.is_none()
+        && usage.banked_resets.is_none()
+    {
+        bail!("usage file {} holds no usage windows yet", path.display());
+    }
+    Ok(usage)
+}
+
+/// `message` without the parts that send the user to the provider's own
+/// CLI, which signs in a folder of its own, not a connected one.
+fn without_cli_hint(message: &str) -> String {
+    message
+        .split("; ")
+        .filter(|part| !part.contains("`codex login`") && !part.contains("`claude`"))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// What to run so the user can sign in again.
@@ -354,7 +508,7 @@ fn credential_file(provider: Provider) -> &'static str {
 
 /// Whether the directory holds a token usage can be read with. A Codex
 /// sign-in in API-key mode, or a Claude config dir never signed in, does not.
-fn has_sign_in(provider: Provider, dir: &Path) -> bool {
+pub(crate) fn has_sign_in(provider: Provider, dir: &Path) -> bool {
     let pointer = match provider {
         Provider::Codex => "/tokens/access_token",
         Provider::Claude => "/claudeAiOauth/accessToken",
@@ -376,26 +530,72 @@ fn standard_home(provider: Provider) -> Result<PathBuf> {
     Ok(user_home()?.join(format!(".{}", provider.id())))
 }
 
-fn profile_name(provider: Provider, home: &Path) -> String {
-    home.file_name()
+fn profile_name(provider: Provider, home: &Path, connected: bool) -> String {
+    let base = home
+        .file_name()
         .and_then(|n| n.to_str())
         .map(|n| n.trim_start_matches('.'))
         .filter(|n| !n.is_empty())
-        .unwrap_or(provider.id())
-        .to_string()
+        .unwrap_or(provider.id());
+    let prefix = format!("{}-", provider.id());
+    match base.strip_prefix(prefix.as_str()) {
+        Some(name) if connected && !name.is_empty() => name.to_string(),
+        _ => spec_safe(base),
+    }
+}
+
+/// A name `spec()` can write and `parse_spec` read back: the name ends at
+/// the first `=`.
+fn spec_safe(name: &str) -> String {
+    name.replace('=', "_")
 }
 
 impl Profile {
     pub fn new(provider: Provider, home: PathBuf) -> Self {
+        Self::new_in(provider, home, connected_root().ok().as_deref())
+    }
+
+    /// `root`: where `login` keeps its sign-ins.
+    fn new_in(provider: Provider, home: PathBuf, root: Option<&Path>) -> Self {
+        let connected = root.is_some_and(|root| is_connected_home(provider, &home, root));
+        // A connected sign-in is named by its folder, whatever path led there.
+        let named = if connected {
+            fs::canonicalize(&home).unwrap_or_else(|_| home.clone())
+        } else {
+            home.clone()
+        };
         Self {
             provider,
-            name: profile_name(provider, &home),
+            name: profile_name(provider, &named, connected),
             home,
+            usage_file: None,
+            connected,
         }
     }
 
-    /// `PROVIDER:PATH` or `PROVIDER:NAME=PATH`.
+    pub fn from_file(provider: Provider, path: PathBuf) -> Self {
+        let name = spec_safe(
+            path.file_stem()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or(provider.id()),
+        );
+        Self {
+            provider,
+            name,
+            home: path.clone(),
+            usage_file: Some(path),
+            connected: false,
+        }
+    }
+
+    /// `PROVIDER:PATH` or `PROVIDER:NAME=PATH`; a PATH of `file:FILE` reads
+    /// usage from FILE.
     pub fn parse_spec(spec: &str) -> Result<Self> {
+        Self::parse_spec_in(spec, connected_root().ok().as_deref())
+    }
+
+    fn parse_spec_in(spec: &str, root: Option<&Path>) -> Result<Self> {
         let Some((provider, rest)) = spec.split_once(':') else {
             bail!(
                 "profile {spec:?} must look like codex:~/.codex or claude:work=~/.claude-work"
@@ -406,17 +606,59 @@ impl Profile {
             Some((name, path)) => (Some(name.trim()), path.trim()),
             None => (None, rest.trim()),
         };
+        let (path, file) = match path.strip_prefix("file:") {
+            Some(file) => (file.trim(), true),
+            None => (path, false),
+        };
         if path.is_empty() {
-            bail!("profile {spec:?} has no directory");
+            bail!(
+                "profile {spec:?} has no {}",
+                if file { "file" } else { "directory" }
+            );
         }
-        let mut profile = Self::new(provider, expand_home(path));
-        if let Some(name) = name.filter(|n| !n.is_empty()) {
+        let mut profile = if file {
+            Self::from_file(provider, expand_home(path))
+        } else {
+            Self::new_in(provider, expand_home(path), root)
+        };
+        // A connected sign-in keeps its folder's name: `login` and `logout`
+        // find it by that name.
+        if let Some(name) = name.filter(|n| !n.is_empty() && !profile.connected) {
             profile.name = name.to_string();
         }
         Ok(profile)
     }
 
+    /// What `--profile` takes to name this profile again.
+    pub fn spec(&self) -> String {
+        let path = match &self.usage_file {
+            Some(file) => format!("file:{}", file.display()),
+            None => self.home.display().to_string(),
+        };
+        format!("{}:{}={path}", self.provider.id(), self.name)
+    }
+
     pub fn sign_in(&self) -> SignIn {
+        if self.usage_file.is_some() {
+            return SignIn {
+                argv: Vec::new(),
+                env: BTreeMap::new(),
+            };
+        }
+        if self.connected {
+            return SignIn {
+                argv: [
+                    "tokensonar",
+                    "login",
+                    self.provider.id(),
+                    "--name",
+                    self.name.as_str(),
+                ]
+                .map(String::from)
+                .to_vec(),
+                env: BTreeMap::new(),
+            };
+        }
         let argv = match self.provider {
             Provider::Codex => vec!["codex".to_string(), "login".to_string()],
             Provider::Claude => vec!["claude".to_string()],
@@ -434,6 +676,9 @@ impl Profile {
     /// Who is signed in, from the provider's own files. Display only: a
     /// missing or unreadable file gives `None` and never fails the report.
     pub fn account(&self) -> Option<Account> {
+        if self.usage_file.is_some() {
+            return None;
+        }
         let account = match self.provider {
             Provider::Codex => codex::account(&self.home),
             Provider::Claude => claude::account(&self.home),
@@ -441,9 +686,23 @@ impl Profile {
         (account.name.is_some() || account.email.is_some()).then_some(account)
     }
 
+    /// When a sign-in made with `tokensonar login` stops working for good,
+    /// whatever its renewals; only Claude reports the date.
+    pub fn sign_in_ends_at(&self) -> Option<DateTime<Utc>> {
+        if !self.connected || self.provider != Provider::Claude {
+            return None;
+        }
+        claude::sign_in_ends_at(&self.home)
+    }
+
     pub fn fetch(&self, cache_dir: &Path, now: DateTime<Utc>) -> Result<Usage> {
+        if let Some(file) = &self.usage_file {
+            return file_usage(self.provider, file, now);
+        }
         match self.provider {
-            Provider::Codex => codex::current(&self.home),
+            // Only a sign-in of our own is renewed: rotating the token of
+            // the Codex CLI's file would sign the CLI out.
+            Provider::Codex => codex::current(&self.home, self.connected),
             Provider::Claude => claude::current(
                 &self.home,
                 &claude::cache_file(cache_dir, &self.home),
@@ -454,23 +713,36 @@ impl Profile {
 }
 
 /// The provider's home from its environment variable, then `~/.codex`,
-/// `~/.codex-*` and the like, keeping those that hold a sign-in.
+/// `~/.codex-*` and the like, then the sign-ins of `tokensonar login`,
+/// keeping those that hold a sign-in.
 pub fn detect(providers: &[Provider]) -> Result<Vec<Profile>> {
-    detect_in(&user_home()?, &|name| std::env::var_os(name), providers)
+    detect_in(
+        &user_home()?,
+        &|name| std::env::var_os(name),
+        providers,
+        connected_root().ok().as_deref(),
+    )
+}
+
+fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect())
+        .unwrap_or_default();
+    entries.sort();
+    entries
 }
 
 fn detect_in(
     home: &Path,
     env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
     providers: &[Provider],
+    connected: Option<&Path>,
 ) -> Result<Vec<Profile>> {
-    let mut entries: Vec<PathBuf> = match fs::read_dir(home) {
-        Ok(dir) => dir.filter_map(|e| e.ok().map(|e| e.path())).collect(),
-        Err(e) => {
-            return Err(e).with_context(|| format!("cannot list {}", home.display()));
-        }
-    };
-    entries.sort();
+    if let Err(e) = fs::read_dir(home) {
+        return Err(e).with_context(|| format!("cannot list {}", home.display()));
+    }
+    let entries = sorted_entries(home);
+    let ours = connected.map(sorted_entries).unwrap_or_default();
     let mut profiles: Vec<Profile> = Vec::new();
     for &provider in providers {
         let standard = home.join(format!(".{}", provider.id()));
@@ -493,18 +765,32 @@ fn detect_in(
                 })
                 .cloned(),
         );
+        candidates.extend(
+            ours.iter()
+                .filter(|path| {
+                    connected.is_some_and(|root| is_connected_home(provider, path, root))
+                })
+                .cloned(),
+        );
         for dir in candidates {
             if !has_sign_in(provider, &dir) {
                 continue;
             }
             let real = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-            let duplicate = profiles.iter().any(|p| {
+            let duplicate = profiles.iter().position(|p| {
                 p.provider == provider
                     && fs::canonicalize(&p.home).unwrap_or_else(|_| p.home.clone())
                         == real
             });
-            if !duplicate {
-                profiles.push(Profile::new(provider, dir));
+            let profile = Profile::new_in(provider, dir, connected);
+            match duplicate {
+                None => profiles.push(profile),
+                // The same folder reached another way: keep it as one of
+                // ours, so tokensonar renews it and names it by its folder.
+                Some(i) if profile.connected && !profiles[i].connected => {
+                    profiles[i] = profile
+                }
+                Some(_) => {}
             }
         }
     }
@@ -541,6 +827,12 @@ pub struct ProfileReport {
     pub provider: Provider,
     pub name: String,
     pub home: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_file: Option<PathBuf>,
+    pub connected: bool,
+    /// The day a connected sign-in stops working, as last reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_in_ends_at: Option<DateTime<Utc>>,
     pub sign_in: SignIn,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<Account>,
@@ -576,23 +868,41 @@ pub fn profile_report(
     posts: &[LastMatch],
     now: DateTime<Utc>,
 ) -> ProfileReport {
+    let ends_at = profile.sign_in_ends_at();
     let (report, error) = match outcome {
         Ok(usage) => (
             Some(report(usage, latest_post(posts, profile.provider), now)),
             None,
         ),
-        Err(e) => (
-            None,
-            Some(ErrorInfo {
-                kind: error_kind(&e),
-                message: format!("{e:#}"),
-            }),
-        ),
+        Err(e) => {
+            let kind = error_kind(&e);
+            // The provider's own hints name its CLI, which would sign in
+            // another folder; a connected sign-in is made again with login.
+            let again = format!(
+                "Connect again in Settings or run `{}`.",
+                profile.sign_in().argv.join(" ")
+            );
+            let message = match (kind, profile.connected, ends_at) {
+                (ErrorKind::SignIn, true, Some(end)) if end <= now => format!(
+                    "Sign-in ended on {}. {again}",
+                    end.with_timezone(&chrono::Local).format("%-d %b")
+                ),
+                (ErrorKind::SignIn, true, _) => format!(
+                    "The sign-in no longer works: {}. {again}",
+                    without_cli_hint(&format!("{e:#}"))
+                ),
+                _ => format!("{e:#}"),
+            };
+            (None, Some(ErrorInfo { kind, message }))
+        }
     };
     ProfileReport {
         provider: profile.provider,
         name: profile.name.clone(),
         home: profile.home.clone(),
+        usage_file: profile.usage_file.clone(),
+        connected: profile.connected,
+        sign_in_ends_at: ends_at,
         sign_in: profile.sign_in(),
         account: profile.account(),
         report,
@@ -846,7 +1156,23 @@ pub(crate) mod tests {
         let env = move |name: &str| {
             (name == "CLAUDE_CONFIG_DIR").then(|| elsewhere.clone().into_os_string())
         };
-        let found = detect_in(home, &env, &Provider::ALL).unwrap();
+        let ours = dir.path().join("data/tokensonar");
+        for (sub, file, body) in [
+            ("claude-work", ".credentials.json", claude),
+            ("codex-team", "auth.json", codex),
+            ("claude-empty", "notes.txt", claude),
+            // Not a name login makes, so not one of ours.
+            ("codex-Bad.Name", "auth.json", codex),
+            ("claude-claude", ".credentials.json", claude),
+        ] {
+            fs::create_dir_all(ours.join(sub)).unwrap();
+            fs::write(ours.join(sub).join(file), body).unwrap();
+        }
+        // Another way into a folder of ours: still one connected profile,
+        // named by the folder.
+        std::os::unix::fs::symlink(ours.join("codex-team"), home.join(".codex-zz"))
+            .unwrap();
+        let found = detect_in(home, &env, &Provider::ALL, Some(&ours)).unwrap();
         let names: Vec<_> = found
             .iter()
             .map(|p| (p.provider, p.name.as_str()))
@@ -856,12 +1182,166 @@ pub(crate) mod tests {
             vec![
                 (Provider::Codex, "codex"),
                 (Provider::Codex, "codex-work"),
+                (Provider::Codex, "team"),
                 (Provider::Claude, "elsewhere"),
                 (Provider::Claude, "claude"),
+                (Provider::Claude, "work"),
             ]
         );
-        let only = detect_in(home, &|_| None, &[Provider::Claude]).unwrap();
+        let connected: Vec<_> = found.iter().map(|p| p.connected).collect();
+        assert_eq!(connected, [false, false, true, false, false, true]);
+        // A spec cannot rename a connected sign-in: login finds it by folder.
+        let spec = format!("claude:Work={}", ours.join("claude-work").display());
+        let named = Profile::parse_spec_in(&spec, Some(&ours)).unwrap();
+        assert_eq!((named.name.as_str(), named.connected), ("work", true));
+        assert_eq!(
+            named.sign_in().argv,
+            ["tokensonar", "login", "claude", "--name", "work"]
+        );
+        let only = detect_in(home, &|_| None, &[Provider::Claude], None).unwrap();
         assert_eq!(only.len(), 1);
+    }
+
+    #[test]
+    fn reads_a_fresh_usage_file_and_refuses_a_stale_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("acct.json");
+        let claude_doc = |fetched: &str| {
+            serde_json::json!({
+                "fetched_at": fetched,
+                "five_hour": {"utilization": 12, "resets_at": null},
+            })
+            .to_string()
+        };
+        fs::write(&path, claude_doc("1970-01-01T00:20:00Z")).unwrap();
+        let usage = file_usage(Provider::Claude, &path, at(1800)).unwrap();
+        assert_eq!(usage.source, Source::File { path: path.clone() });
+        assert_eq!(usage.observed_at, at(1200));
+        assert_eq!(usage.windows[0].used_percent, 12.0);
+        let err = file_usage(Provider::Claude, &path, at(1200 + 31 * 60)).unwrap_err();
+        assert!(
+            err.to_string().contains("is stale: last updated 31m ago"),
+            "{err}"
+        );
+        let err = file_usage(Provider::Claude, &path, at(1200 - 6 * 60)).unwrap_err();
+        assert!(
+            err.to_string().contains("is dated 6m in the future"),
+            "{err}"
+        );
+        assert!(file_usage(Provider::Claude, &path, at(1200 - 4 * 60)).is_ok());
+        fs::write(&path, claude_doc("yesterday")).unwrap();
+        let err = file_usage(Provider::Claude, &path, at(1800)).unwrap_err();
+        assert!(err.to_string().contains("is not an RFC 3339 time"), "{err}");
+
+        fs::write(&path, r#"{"rate_limit": {"primary_window": null}}"#).unwrap();
+        let err = file_usage(Provider::Codex, &path, Utc::now()).unwrap_err();
+        assert!(
+            err.to_string().contains("holds no usage windows yet"),
+            "{err}"
+        );
+        // Without fetched_at the modification time counts: just written.
+        fs::write(
+            &path,
+            r#"{"rate_limit": {"primary_window": {"used_percent": 40, "limit_window_seconds": 18000}}}"#,
+        )
+        .unwrap();
+        let usage = file_usage(Provider::Codex, &path, Utc::now()).unwrap();
+        assert_eq!(usage.windows[0].label, "5h");
+        assert_eq!(usage.source, Source::File { path: path.clone() });
+        let err = file_usage(
+            Provider::Codex,
+            &path,
+            Utc::now() + chrono::Duration::hours(2),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("stale"), "{err}");
+
+        fs::write(&path, "not json").unwrap();
+        let err = file_usage(Provider::Claude, &path, Utc::now()).unwrap_err();
+        assert!(err.to_string().contains("is not valid JSON"), "{err}");
+        fs::write(&path, r#"{"error": "x"}"#).unwrap();
+        let err = file_usage(Provider::Claude, &path, Utc::now()).unwrap_err();
+        assert!(format!("{err:#}").contains("has no limits"), "{err:#}");
+        let missing = dir.path().join("none.json");
+        assert!(file_usage(Provider::Claude, &missing, Utc::now()).is_err());
+    }
+
+    #[test]
+    fn usage_file_specs() {
+        let p = Profile::parse_spec("claude:proxy=file:/u/acct1.json").unwrap();
+        assert_eq!(p.name, "proxy");
+        assert_eq!(p.usage_file, Some(PathBuf::from("/u/acct1.json")));
+        assert_eq!(p.spec(), "claude:proxy=file:/u/acct1.json");
+        // A name with `=` would split differently when read back.
+        let odd = Profile::new(Provider::Claude, PathBuf::from("/h/.claude=old"));
+        assert_eq!(odd.name, "claude_old");
+        let back = Profile::parse_spec(&odd.spec()).unwrap();
+        assert_eq!((back.name, back.home), (odd.name.clone(), odd.home.clone()));
+        assert!(p.sign_in().argv.is_empty());
+        assert_eq!(p.account(), None);
+        let p = Profile::parse_spec("codex:file:/u/team.json").unwrap();
+        assert_eq!(p.name, "team");
+        assert!(Profile::parse_spec("codex:x=file:").is_err());
+        let json = serde_json::to_value(&p).unwrap();
+        assert_eq!(json["usage_file"], "/u/team.json");
+        assert_eq!(json["connected"], false);
+        let dir = Profile::parse_spec("codex:/x/.codex").unwrap();
+        assert!(
+            serde_json::to_value(&dir)
+                .unwrap()
+                .get("usage_file")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn connected_profiles_are_named_and_signed_in_with_tokensonar() {
+        assert_eq!(
+            profile_name(Provider::Claude, Path::new("/d/claude-work"), true),
+            "work"
+        );
+        assert_eq!(
+            profile_name(Provider::Claude, Path::new("/d/claude-work"), false),
+            "claude-work"
+        );
+        let profile = Profile {
+            provider: Provider::Codex,
+            name: "team".into(),
+            home: PathBuf::from("/d/codex-team"),
+            usage_file: None,
+            connected: true,
+        };
+        assert_eq!(
+            profile.sign_in().argv,
+            ["tokensonar", "login", "codex", "--name", "team"]
+        );
+        assert!(profile.sign_in().env.is_empty());
+        let refused = Err(fail(ErrorKind::SignIn, "usage request refused (HTTP 401)"));
+        let r = profile_report(&profile, refused, &[], at(0));
+        let error = r.error.unwrap();
+        assert_eq!(error.kind, ErrorKind::SignIn);
+        assert_eq!(
+            error.message,
+            "The sign-in no longer works: usage request refused (HTTP 401). Connect \
+             again in Settings or run `tokensonar login codex --name team`."
+        );
+        let hinted = Err(fail(
+            ErrorKind::SignIn,
+            "usage request refused (HTTP 403); sign in again with `codex login`",
+        ));
+        let r = profile_report(&profile, hinted, &[], at(0));
+        assert!(r.error.unwrap().message.starts_with(
+            "The sign-in no longer works: usage request refused (HTTP 403). Connect"
+        ));
+        assert!(r.connected);
+        // Not connected: the provider's own hint stays.
+        let plain = Profile {
+            connected: false,
+            ..profile
+        };
+        let refused = Err(fail(ErrorKind::SignIn, "run `codex login`"));
+        let r = profile_report(&plain, refused, &[], at(0));
+        assert_eq!(r.error.unwrap().message, "run `codex login`");
     }
 
     #[test]

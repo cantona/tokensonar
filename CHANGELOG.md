@@ -32,5 +32,13 @@ What changed in each release of Token Sonar.
 - A desktop notification for a new reset post, and a switch to turn email
   off (`MAIL_ENABLED=false`) and keep only the popup and the notification.
 - A Debian package, built with `cargo deb`.
+- `tokensonar login` and `logout`: connect a Claude or Codex account in the
+  browser, or with a code (`--code`), without Claude Code or the Codex CLI.
+  tokensonar keeps the sign-in in `~/.local/share/tokensonar/` and renews
+  it itself. Settings → Profiles has Connect, Connect Again and Sign Out,
+  and shows the day a Claude sign-in ends; the popup reminds you before.
+- Usage files: a profile `provider:name=file:PATH` reads the usage another
+  program saved, and reports it as stale after 30 minutes.
+- When Claude refuses usage (HTTP 403), the popup shows Claude's message.
 
 [Unreleased]: https://github.com/cantona/tokensonar/commits/master

@@ -6,11 +6,12 @@ import Gdk from 'gi://Gdk';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk';
+import Pango from 'gi://Pango';
 
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 
 import {alertsPage} from './alertsPage.js';
-import {configPath, findBinary} from './shared.js';
+import {configPath, findBinary, toolError} from './shared.js';
 
 const COLOR_KEYS = [
     ['color-ok', 'Normal', 'Under 70% used; a pace that stays under 80% by reset'],
@@ -20,28 +21,398 @@ const COLOR_KEYS = [
 ];
 
 const PROVIDERS = [['codex', 'Codex'], ['claude', 'Claude']];
+const PROVIDER_TITLES = Object.fromEntries(PROVIDERS);
+// What `tokensonar login --name` accepts: not a provider's id either.
+const NAME_PATTERN = /^(?!(?:codex|claude)$)[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
 
-// The sign-ins `tokensonar profiles --json` finds, as [{provider, name, home}].
-function detectProfiles(settings) {
+// Runs the tool; resolves with what it printed, rejects with its last error.
+function runTool(settings, args) {
     const binary = findBinary(settings.get_string('binary-path'));
     if (!binary)
         return Promise.reject(new Error('tokensonar not found'));
-    const argv = [binary, 'profiles', '--json', '--env-file', configPath(settings)];
-    for (const provider of settings.get_strv('providers'))
-        argv.push('--provider', provider);
     return new Promise((resolve, reject) => {
-        const proc = Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE);
+        const proc = Gio.Subprocess.new([binary, ...args], Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE);
         proc.communicate_utf8_async(null, null, (p, result) => {
             try {
                 const [, stdout, stderr] = p.communicate_utf8_finish(result);
                 if (!p.get_successful())
-                    throw new Error(stderr.trim().split('\n').pop() || 'tokensonar failed');
-                resolve(JSON.parse(stdout));
+                    throw new Error(toolError(stderr));
+                resolve(stdout);
             } catch (e) {
                 reject(e);
             }
         });
     });
+}
+
+// What `tokensonar profiles --json` says about `specs`, in their order, or
+// about the detected sign-ins when there are none: [{provider, name, home,
+// usage_file, connected, spec, sign_in_ends_at}].
+async function listProfiles(settings, specs) {
+    const args = ['profiles', '--json', '--env-file', configPath(settings)];
+    if (specs.length) {
+        for (const spec of specs)
+            args.push('--profile', spec);
+    } else {
+        for (const provider of settings.get_strv('providers'))
+            args.push('--provider', provider);
+    }
+    return JSON.parse(await runTool(settings, args));
+}
+
+// Calls `onLine` for each line of `stream`; resolves at its end.
+function readLines(stream, onLine) {
+    const data = new Gio.DataInputStream({base_stream: stream, close_base_stream: true});
+    return new Promise(resolve => {
+        const next = () => data.read_line_async(GLib.PRIORITY_DEFAULT, null, (d, result) => {
+            let line;
+            try {
+                [line] = d.read_line_finish_utf8(result);
+            } catch {
+                resolve();
+                return;
+            }
+            if (line === null) {
+                resolve();
+                return;
+            }
+            try {
+                onLine(line);
+            } catch (e) {
+                console.error(`tokensonar: cannot handle "${line}": ${e.message}`);
+            }
+            next();
+        });
+        next();
+    });
+}
+
+// Whether a browser was started for `uri`.
+function openUri(uri) {
+    try {
+        Gio.AppInfo.launch_default_for_uri(uri, null);
+        return true;
+    } catch (e) {
+        console.error(`tokensonar: cannot open ${uri}: ${e.message}`);
+        return false;
+    }
+}
+
+function dayOf(iso, format = '%-d %b') {
+    const date = iso ? GLib.DateTime.new_from_iso8601(iso, null) : null;
+    return date ? date.to_local().format(format) : '';
+}
+
+function toast(window, title) {
+    window.add_toast(new Adw.Toast({title, timeout: 5, use_markup: false}));
+}
+
+// Where `tokensonar login` keeps a sign-in; the tool reads XDG_DATA_HOME
+// the same way.
+function connectedHome(provider, name) {
+    return GLib.build_filenamev([GLib.get_user_data_dir(), 'tokensonar', `${provider}-${name}`]);
+}
+
+// Resolves with {name, useCode}, or null when cancelled. `again`: `name` is
+// the sign-in to make again, so keeping it replaces nothing unexpected.
+function askConnect(window, provider, name, again) {
+    const title = PROVIDER_TITLES[provider];
+    const dialog = new Adw.AlertDialog({
+        heading: `Connect a ${title} account`,
+        body: provider === 'claude'
+            ? 'Your browser opens to sign in and comes back here by itself. If the browser cannot reach this computer, use a code instead.'
+            : 'Your browser opens to sign in and comes back here by itself. To sign in on another device, use a code instead.',
+    });
+    const entry = new Gtk.Entry({text: name, placeholder_text: 'e.g. work or personal', activates_default: true});
+    const box = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 6});
+    box.append(new Gtk.Label({label: 'A name for this sign-in, shown in the popup', xalign: 0, css_classes: ['dim-label']}));
+    box.append(entry);
+    const replaces = new Gtk.Label({
+        label: 'A sign-in with this name exists; connecting replaces it.',
+        xalign: 0,
+        wrap: true,
+        css_classes: ['warning'],
+    });
+    box.append(replaces);
+    dialog.set_extra_child(box);
+    dialog.focus_widget = entry;
+    dialog.add_response('cancel', 'Cancel');
+    dialog.add_response('code', 'Use a Code');
+    dialog.add_response('connect', 'Connect');
+    dialog.set_response_appearance('connect', Adw.ResponseAppearance.SUGGESTED);
+    dialog.set_default_response('connect');
+    dialog.set_close_response('cancel');
+    const check = () => {
+        const ok = NAME_PATTERN.test(entry.text);
+        replaces.visible = ok && !(again && entry.text === name) &&
+            GLib.file_test(connectedHome(provider, entry.text), GLib.FileTest.EXISTS);
+        dialog.set_response_enabled('connect', ok);
+        dialog.set_response_enabled('code', ok);
+        // An empty box waits for a name; only a wrong one is an error.
+        if (ok || !entry.text)
+            entry.remove_css_class('error');
+        else
+            entry.add_css_class('error');
+    };
+    entry.connect('changed', check);
+    check();
+    return new Promise(resolve => {
+        dialog.connect('response', (_d, response) => resolve(
+            response === 'cancel' ? null : {name: entry.text, useCode: response === 'code'}));
+        dialog.present(window);
+    });
+}
+
+// Which provider a usage file holds; null when cancelled.
+function askProvider(window, path) {
+    const dialog = new Adw.AlertDialog({
+        heading: 'Whose usage is this?',
+        body: GLib.path_get_basename(path),
+    });
+    dialog.add_response('cancel', 'Cancel');
+    for (const [id, title] of PROVIDERS)
+        dialog.add_response(id, title);
+    dialog.set_close_response('cancel');
+    return new Promise(resolve => {
+        dialog.connect('response', (_d, response) => resolve(response === 'cancel' ? null : response));
+        dialog.present(window);
+    });
+}
+
+// The code a Claude sign-in page shows; null when cancelled.
+// `url`: the page to show when no browser could be opened for it.
+// `shown` gets the dialog, so the sign-in can close it when it ends.
+function askCode(window, url, shown) {
+    const dialog = new Adw.AlertDialog({
+        heading: 'Paste the code',
+        body: 'After you authorize in the browser, the page shows a code. Paste it here.',
+    });
+    const entry = new Gtk.Entry({activates_default: true});
+    if (url) {
+        const box = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 6});
+        box.append(new Gtk.Label({label: 'Open this address in a browser:', xalign: 0, css_classes: ['dim-label']}));
+        box.append(new Gtk.Label({label: url, xalign: 0, selectable: true, wrap: true, wrap_mode: Pango.WrapMode.CHAR}));
+        box.append(entry);
+        dialog.set_extra_child(box);
+    } else {
+        dialog.set_extra_child(entry);
+    }
+    dialog.focus_widget = entry;
+    shown(dialog);
+    dialog.add_response('cancel', 'Cancel');
+    dialog.add_response('apply', 'Sign In');
+    dialog.set_response_appearance('apply', Adw.ResponseAppearance.SUGGESTED);
+    dialog.set_default_response('apply');
+    dialog.set_close_response('cancel');
+    const check = () => dialog.set_response_enabled('apply', entry.text.trim().length > 0);
+    entry.connect('changed', check);
+    check();
+    return new Promise(resolve => {
+        dialog.connect('response', (_d, response) =>
+            resolve(response === 'apply' ? entry.text.trim() : null));
+        dialog.present(window);
+    });
+}
+
+// A row that signs in to one provider with `tokensonar login`.
+class ConnectRow {
+    constructor(settings, window, provider, onConnected) {
+        this._settings = settings;
+        this._window = window;
+        this._provider = provider;
+        this._onConnected = onConnected;
+        this._proc = null;
+        this._dialog = null;
+        this._connected = null;
+        const tool = provider === 'claude' ? 'Claude Code' : 'the Codex CLI';
+        this._idle = `Signs in through the browser; ${tool} is not needed`;
+        this.row = new Adw.ActionRow({
+            title: `Connect a ${PROVIDER_TITLES[provider]} account`,
+            subtitle: this._idle,
+            subtitle_selectable: true,
+            use_markup: false,
+        });
+        this._cancel = new Gtk.Button({label: 'Cancel', valign: Gtk.Align.CENTER, visible: false});
+        this._cancel.connect('clicked', () => this.stop());
+        this._connect = new Gtk.Button({label: 'Connect…', valign: Gtk.Align.CENTER});
+        this._connect.connect('clicked', () => this.start(''));
+        this.row.add_suffix(this._cancel);
+        this.row.add_suffix(this._connect);
+    }
+
+    // `name`: the sign-in to make again; '' for a new one.
+    async start(name) {
+        if (this._proc)
+            return;
+        // A new sign-in gets no made-up name: only the person knows which
+        // account they are about to connect.
+        const choice = await askConnect(this._window, this._provider, name, Boolean(name));
+        if (choice)
+            this._run(choice.name, choice.useCode);
+    }
+
+    get busy() {
+        return this._proc !== null;
+    }
+
+    stop() {
+        this._proc?.force_exit();
+        this._dialog?.close();
+    }
+
+    // For a closing window: ends the sign-in without touching the row.
+    dispose() {
+        const proc = this._proc;
+        this._proc = null;
+        proc?.force_exit();
+    }
+
+    // After a sign-out: the row no longer says that sign-in is connected.
+    forget(name) {
+        if (!this._proc && this._connected === name)
+            this._finish();
+    }
+
+    // `connected`: the name the row now reports as connected.
+    _finish(text = null, connected = null) {
+        this._connected = connected;
+        this._proc = null;
+        this._dialog?.close();
+        this._dialog = null;
+        this._connect.sensitive = true;
+        this._cancel.visible = false;
+        this.row.subtitle = text ?? this._idle;
+    }
+
+    _run(name, useCode) {
+        const binary = findBinary(this._settings.get_string('binary-path'));
+        if (!binary) {
+            this._finish('Failed: tokensonar not found');
+            return;
+        }
+        const argv = [binary, 'login', this._provider, '--name', name, '--json', '--no-browser'];
+        if (useCode)
+            argv.push('--code');
+        let proc;
+        try {
+            proc = Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDIN_PIPE |
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE);
+        } catch (e) {
+            this._finish(`Failed: ${e.message}`);
+            return;
+        }
+        this._proc = proc;
+        this._connect.sensitive = false;
+        this._cancel.visible = true;
+        this.row.subtitle = 'Starting…';
+        let done = null;
+        let lastError = '';
+        let tooOld = false;
+        let opened = true;
+        let url = null;
+        const onEvent = line => {
+            let event;
+            try {
+                event = JSON.parse(line);
+            } catch {
+                return;
+            }
+            if (this._proc !== proc)
+                return;
+            switch (event.event) {
+            case 'open':
+                opened = openUri(event.url);
+                url = event.url;
+                this.row.subtitle = opened ? 'Waiting for the browser…' : `Open this address in a browser: ${url}`;
+                break;
+            case 'paste':
+                this.row.subtitle = 'Waiting for the code…';
+                let pasteDialog = null;
+                askCode(this._window, opened ? null : url, dialog => {
+                    pasteDialog = dialog;
+                    this._dialog = dialog;
+                }).then(code => {
+                    if (this._dialog === pasteDialog)
+                        this._dialog = null;
+                    if (this._proc !== proc)
+                        return;
+                    if (code === null) {
+                        proc.force_exit();
+                        return;
+                    }
+                    try {
+                        const stdin = proc.get_stdin_pipe();
+                        stdin.write_bytes(new GLib.Bytes(new TextEncoder().encode(`${code}\n`)), null);
+                        stdin.close(null);
+                    } catch (e) {
+                        // The sign-in ended meanwhile; its exit says why.
+                        console.error(`tokensonar: cannot pass the code on: ${e.message}`);
+                        return;
+                    }
+                    this.row.subtitle = 'Checking the code…';
+                });
+                break;
+            case 'device':
+                this.row.subtitle = `Enter ${event.code} at ${event.url.replace(/^https:\/\//, '')}`;
+                this._showDeviceCode(proc, event);
+                break;
+            case 'done':
+                done = event;
+                break;
+            }
+        };
+        Promise.all([
+            readLines(proc.get_stdout_pipe(), onEvent),
+            readLines(proc.get_stderr_pipe(), line => {
+                if (line.includes('unknown command "login"'))
+                    tooOld = true;
+                if (line.trim())
+                    lastError = line;
+            }),
+        ]).then(() => proc.wait_async(null, (p, result) => {
+            try {
+                p.wait_finish(result);
+            } catch {}
+            if (this._proc !== proc)
+                return;
+            if (done) {
+                this._finish(`Connected: ${done.name}`, done.name);
+                this._onConnected(done);
+            } else if (p.get_if_signaled()) {
+                this._finish();
+            } else if (tooOld) {
+                this._finish('Failed: this tokensonar cannot connect accounts; update it');
+            } else {
+                this._finish(`Failed: ${toolError(lastError)}`);
+            }
+        }));
+    }
+
+    _showDeviceCode(proc, event) {
+        const dialog = new Adw.AlertDialog({
+            heading: 'Enter this code',
+            body: `Open ${event.url} on any device, sign in, and enter the code. This window carries on by itself.`,
+        });
+        // A response closes the dialog, so opening the page is a button of
+        // its own: the code has to stay in sight while it is typed there.
+        const box = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 12});
+        box.append(new Gtk.Label({label: event.code, selectable: true, css_classes: ['title-1']}));
+        const open = new Gtk.Button({label: 'Open Page', halign: Gtk.Align.CENTER, css_classes: ['pill', 'suggested-action']});
+        open.connect('clicked', () => openUri(event.url));
+        box.append(open);
+        dialog.set_extra_child(box);
+        dialog.add_response('cancel', 'Cancel');
+        dialog.add_response('hide', 'Hide');
+        dialog.set_close_response('hide');
+        dialog.connect('response', (_d, response) => {
+            if (this._dialog === dialog)
+                this._dialog = null;
+            if (response === 'cancel' && this._proc === proc)
+                proc.force_exit();
+        });
+        this._dialog = dialog;
+        dialog.present(this._window);
+    }
 }
 
 // `tokensonar --version` prints "tokensonar 0.1.0"; a tool built before the
@@ -63,13 +434,6 @@ function toolVersionOf(settings) {
             }
         });
     });
-}
-
-function specOf(profile) {
-    const base = profile.home.split('/').pop().replace(/^\./, '');
-    return base === profile.name
-        ? `${profile.provider}:${profile.home}`
-        : `${profile.provider}:${profile.name}=${profile.home}`;
 }
 
 // The shape `Profile::parse_spec` accepts, so an obvious typo fails here;
@@ -373,7 +737,7 @@ export default class TokenSonarPreferences extends ExtensionPreferences {
 
         const group = new Adw.PreferencesGroup({
             title: 'Sign-ins',
-            description: '~/.codex, ~/.claude, or any CODEX_HOME / CLAUDE_CONFIG_DIR',
+            description: '~/.codex, ~/.claude, any CODEX_HOME / CLAUDE_CONFIG_DIR, an account connected below, or a usage file another tool keeps up to date',
         });
         // Its own row at the end, like "Reset Appearance…", so the
         // description keeps the full width.
@@ -387,70 +751,252 @@ export default class TokenSonarPreferences extends ExtensionPreferences {
         page.add(group);
 
         const addRow = new Adw.EntryRow({title: 'Add: codex:~/.codex-work or claude:work=~/.claude-work', show_apply_button: true});
+        const addFile = new Adw.ButtonRow({title: 'Add a Usage File…'});
         // A list of our own, so sign-in rows go in above "Add" and "Detect
         // Again" without taking out a row that may have the focus.
         const list = new Gtk.ListBox({selection_mode: Gtk.SelectionMode.NONE, css_classes: ['boxed-list']});
         list.append(addRow);
+        list.append(addFile);
         list.append(detect);
         group.add(list);
+
+        const connectGroup = new Adw.PreferencesGroup({title: 'Connect'});
+        const connectRows = {};
+        page.add(connectGroup);
+
         let rows = [];
         // `listed` is what the rows show: the explicit list, or the detected
         // sign-ins while the list is empty. Removing or adding turns it explicit.
         let listed = [];
+        // What the tool said about each of `listed`, or null when it failed.
+        let details = [];
         let generation = 0;
-        const rebuild = async () => {
-            // A later rebuild may start while this one waits for detection.
-            const mine = ++generation;
+        let closed = false;
+        // Whether `listed` holds every detected sign-in: false while a
+        // rebuild waits for the tool, or after it failed.
+        let detectedRead = false;
+        // The list a change starts from: the explicit one as it is now, or
+        // the detected sign-ins. Null, with a toast, while those are unknown:
+        // a list of only the new entry would hide all the others.
+        const current = () => {
             const explicit = settings.get_strv('profiles');
-            let status = null;
-            let found;
-            if (explicit.length) {
-                found = explicit;
-                detect.sensitive = true;
-            } else {
-                detect.sensitive = false;
+            if (explicit.length)
+                return explicit;
+            if (detectedRead)
+                return listed;
+            toast(window, 'The detected sign-ins are not read yet, so the list cannot change');
+            return null;
+        };
+        // False when the list cannot change yet.
+        const add = spec => {
+            const list = current();
+            if (!list)
+                return false;
+            if (!list.includes(spec))
+                settings.set_strv('profiles', [...list, spec]);
+            return true;
+        };
+        // The panel reloads on its own only when a setting changes.
+        const signInsChanged = () => settings.set_int64('sign-ins-changed', GLib.get_real_time());
+        const signOut = (spec, profile) => {
+            const explicit = settings.get_strv('profiles');
+            const last = explicit.length === 1 && explicit[0] === spec;
+            const dialog = new Adw.AlertDialog({
+                heading: `Sign out of ${PROVIDER_TITLES[profile.provider]} “${profile.name}”?`,
+                body: 'Token Sonar forgets this sign-in. The account itself is not changed, and you can connect it again.' +
+                    (last ? ' It is the last sign-in on the list, so the list goes back to the detected sign-ins.' : ''),
+            });
+            dialog.add_response('cancel', 'Cancel');
+            dialog.add_response('sign-out', 'Sign Out');
+            dialog.set_response_appearance('sign-out', Adw.ResponseAppearance.DESTRUCTIVE);
+            dialog.set_close_response('cancel');
+            dialog.connect('response', async (_d, response) => {
+                if (response !== 'sign-out')
+                    return;
                 try {
-                    found = (await detectProfiles(settings)).map(specOf);
+                    await runTool(settings, ['logout', profile.provider, '--name', profile.name]);
                 } catch (e) {
-                    found = [];
-                    status = `Detection failed: ${e.message}`;
+                    // Already gone (signed out elsewhere): only the row is left to drop.
+                    if (GLib.file_test(profile.home, GLib.FileTest.EXISTS)) {
+                        if (!closed)
+                            toast(window, `Sign out failed: ${e.message}`);
+                        return;
+                    }
                 }
-                if (!found.length && !status)
-                    status = 'No sign-in found. Run `codex login` or `claude` first.';
-            }
-            if (mine !== generation)
-                return;
-            listed = found;
-            rows.forEach(row => list.remove(row));
-            rows = [];
-            for (const spec of listed) {
-                const row = new Adw.ActionRow({
-                    title: spec.replace(/:.*/, ''),
-                    subtitle: spec.replace(/^[^:]*:/, ''),
-                    subtitle_selectable: true,
+                signInsChanged();
+                if (!closed)
+                    connectRows[profile.provider].forget(profile.name);
+                // The settings outlive the window: drop the spec even after
+                // it closed. That is best effort, since the prefs process
+                // quits about two seconds after its window closes; a slower
+                // logout leaves the spec listed, and the panel reports it.
+                const now = settings.get_strv('profiles');
+                const next = now.filter(s => s !== spec);
+                if (next.length) {
+                    if (next.length < now.length)
+                        settings.set_strv('profiles', next);
+                    else if (!closed)
+                        rebuild();
+                    if (closed)
+                        Gio.Settings.sync();
+                    return;
+                }
+                // Back to detection, where PROFILES in the settings file may
+                // still name it.
+                if (now.length)
+                    settings.set_strv('profiles', []);
+                if (closed) {
+                    Gio.Settings.sync();
+                    return;
+                }
+                rebuild().then(listedAll => {
+                    if (listedAll && !closed && !settings.get_strv('profiles').length &&
+                        details.some(p => p?.home === profile.home))
+                        toast(window, 'Signed out, but PROFILES in the settings file still lists it');
                 });
-                if (!explicit.length)
-                    row.title += ' (detected)';
-                const remove = new Gtk.Button({
-                    icon_name: 'user-trash-symbolic',
-                    tooltip_text: 'Remove',
+            });
+            dialog.present(window);
+        };
+        const rowFor = (spec, profile, explicit) => {
+            const home = GLib.get_home_dir();
+            const tidy = path => path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path;
+            const row = new Adw.ActionRow({subtitle_selectable: true, use_markup: false});
+            if (profile) {
+                row.title = `${PROVIDER_TITLES[profile.provider]} · ${profile.name}`;
+                if (profile.usage_file) {
+                    row.subtitle = `Usage file: ${tidy(profile.usage_file)}`;
+                } else if (profile.connected) {
+                    const ends = dayOf(profile.sign_in_ends_at);
+                    const ended = ends && Date.parse(profile.sign_in_ends_at) <= Date.now();
+                    if (!ends)
+                        row.subtitle = 'Connected';
+                    else
+                        row.subtitle = ended ? `Sign-in ended on ${ends}` : `Connected · ends ${ends}`;
+                } else {
+                    row.subtitle = tidy(profile.home);
+                }
+            } else {
+                row.title = PROVIDER_TITLES[spec.replace(/:.*/, '')] ?? spec.replace(/:.*/, '');
+                row.subtitle = spec.replace(/^[^:]*:/, '');
+            }
+            if (!explicit)
+                row.title += ' (detected)';
+            if (profile?.connected) {
+                const again = new Gtk.Button({label: 'Connect Again', valign: Gtk.Align.CENTER});
+                again.connect('clicked', () => {
+                    if (connectRows[profile.provider].busy)
+                        toast(window, `A ${PROVIDER_TITLES[profile.provider]} sign-in is already running`);
+                    else
+                        connectRows[profile.provider].start(profile.name);
+                });
+                row.add_suffix(again);
+                const out = new Gtk.Button({
+                    icon_name: 'system-log-out-symbolic',
+                    tooltip_text: 'Sign Out',
                     valign: Gtk.Align.CENTER,
                     css_classes: ['flat'],
                 });
-                remove.connect('clicked', () => {
-                    const next = listed.filter(s => s !== spec);
-                    // An empty list means "detect", so the last one cannot go.
-                    if (next.length)
-                        settings.set_strv('profiles', next);
-                });
-                remove.sensitive = listed.length > 1;
-                row.add_suffix(remove);
-                rows.push(row);
+                out.connect('clicked', () => signOut(spec, profile));
+                row.add_suffix(out);
+                return row;
             }
-            if (status)
-                rows.push(new Adw.ActionRow({title: status}));
-            rows.forEach((row, index) => list.insert(row, index));
+            const remove = new Gtk.Button({
+                icon_name: 'user-trash-symbolic',
+                tooltip_text: 'Remove',
+                valign: Gtk.Align.CENTER,
+                css_classes: ['flat'],
+            });
+            remove.connect('clicked', () => {
+                const next = current()?.filter(s => s !== spec) ?? [];
+                // An empty list means "detect", so the last one cannot go.
+                if (next.length)
+                    settings.set_strv('profiles', next);
+            });
+            remove.sensitive = listed.length > 1;
+            row.add_suffix(remove);
+            return row;
         };
+        // Resolves true when it showed what the tool listed.
+        const rebuild = async () => {
+            // A later rebuild may start while this one waits for the tool.
+            const mine = ++generation;
+            detectedRead = false;
+            const explicit = settings.get_strv('profiles');
+            let status = null;
+            let found = explicit;
+            let known = explicit.map(() => null);
+            let listedAll = false;
+            if (explicit.length)
+                listed = explicit;
+            detect.sensitive = explicit.length > 0;
+            try {
+                const profiles = await listProfiles(settings, explicit);
+                if (explicit.length && profiles.length !== explicit.length)
+                    throw new Error(`tokensonar listed ${profiles.length} sign-ins for ${explicit.length}`);
+                if (profiles.some(p => typeof p.spec !== 'string'))
+                    throw new Error('this tokensonar is too old for these settings; update it');
+                known = profiles;
+                if (!explicit.length)
+                    found = profiles.map(p => p.spec);
+                listedAll = true;
+            } catch (e) {
+                // A tool from before `profiles` took --profile.
+                const message = /only applies to the usage command|unknown command/.test(e.message)
+                    ? 'this tokensonar is too old for these settings; update it'
+                    : e.message;
+                status = explicit.length
+                    ? `Cannot read these sign-ins: ${message}`
+                    : `Detection failed: ${message}`;
+            }
+            if (!found.length && !status)
+                status = 'No sign-in found. Connect an account below, or run `codex login` or `claude`.';
+            if (closed || mine !== generation)
+                return false;
+            listed = found;
+            details = known;
+            detectedRead = listedAll;
+            rows.forEach(row => list.remove(row));
+            rows = listed.map((spec, i) => rowFor(spec, details[i], explicit.length > 0));
+            if (status)
+                rows.push(new Adw.ActionRow({title: status, title_selectable: true, use_markup: false}));
+            rows.forEach((row, index) => list.insert(row, index));
+            return listedAll;
+        };
+
+        for (const [provider] of PROVIDERS) {
+            connectRows[provider] = new ConnectRow(settings, window, provider, done => {
+                signInsChanged();
+                if (closed)
+                    return;
+                // The account was connected to be shown.
+                const providers = settings.get_strv('providers');
+                if (!providers.includes(provider)) {
+                    settings.set_strv('providers', PROVIDERS.map(([p]) => p)
+                        .filter(p => p === provider || providers.includes(p)));
+                }
+                const shown = details.some(p => p?.home === done.home) || settings.get_strv('profiles').includes(done.spec);
+                if (settings.get_strv('profiles').length && !shown) {
+                    add(done.spec);
+                    return;
+                }
+                rebuild().then(listedAll => {
+                    if (listedAll && !closed && !settings.get_strv('profiles').length &&
+                        !details.some(p => p?.home === done.home))
+                        toast(window, 'Connected, but PROFILES in the settings file leaves it out');
+                });
+            });
+            connectGroup.add(connectRows[provider].row);
+        }
+        window.connect('close-request', () => {
+            // Like an account to follow, a valid entry still in "Add" is added.
+            const spec = addRow.text.trim();
+            if (validSpec(spec))
+                add(spec);
+            closed = true;
+            Object.values(connectRows).forEach(row => row.dispose());
+            return false;
+        });
+
         addRow.connect('apply', () => {
             const spec = addRow.text.trim();
             if (!validSpec(spec)) {
@@ -458,16 +1004,34 @@ export default class TokenSonarPreferences extends ExtensionPreferences {
                 return;
             }
             addRow.remove_css_class('error');
-            addRow.text = '';
-            if (!listed.includes(spec))
-                settings.set_strv('profiles', [...listed, spec]);
+            if (add(spec))
+                addRow.text = '';
         });
-        window.connect('close-request', () => {
-            // Like an account to follow, a valid entry still in "Add" is added.
-            const spec = addRow.text.trim();
-            if (validSpec(spec) && !listed.includes(spec))
-                settings.set_strv('profiles', [...listed, spec]);
-            return false;
+        addFile.connect('activated', async () => {
+            // Refused now rather than after the file and provider are picked.
+            if (!current())
+                return;
+            const filter = new Gtk.FileFilter({name: 'JSON'});
+            filter.add_pattern('*.json');
+            const filters = new Gio.ListStore({item_type: Gtk.FileFilter});
+            filters.append(filter);
+            const chooser = new Gtk.FileDialog({title: 'Add a Usage File', filters, modal: true});
+            const file = await new Promise(resolve => chooser.open(window, null, (d, result) => {
+                try {
+                    resolve(d.open_finish(result));
+                } catch {
+                    resolve(null);
+                }
+            }));
+            const path = file?.get_path();
+            if (closed || !path)
+                return;
+            const provider = await askProvider(window, path);
+            if (closed || !provider)
+                return;
+            const stem = GLib.path_get_basename(path).replace(/\.json$/i, '');
+            const name = stem.replace(/[=\s]+/g, '-').replace(/^-+|-+$/g, '') || 'usage';
+            add(`${provider}:${name}=file:${path}`);
         });
         settings.connect('changed::profiles', rebuild);
         settings.connect('changed::providers', () => {

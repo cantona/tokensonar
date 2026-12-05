@@ -235,6 +235,7 @@ where
             )
         }
         Source::Cache { saved_at } => format!("cached · {}", at(*saved_at)),
+        Source::File { .. } => format!("usage file · {}", at(report.observed_at)),
     }
 }
 
@@ -463,6 +464,9 @@ mod tests {
             provider,
             name: name.into(),
             home: PathBuf::from("/h"),
+            usage_file: None,
+            connected: false,
+            sign_in_ends_at: None,
             account: None,
             sign_in: SignIn {
                 argv: vec!["claude".into()],

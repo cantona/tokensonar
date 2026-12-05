@@ -10,14 +10,20 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::Value;
 
+use super::files::{Lock, write_private};
 use super::{
     Account, BankedResets, Credits, ErrorKind, Source, Usage, Window, duration_label,
-    fail, http_agent, network_error, non_blank,
+    fail, http_agent, network_error, non_blank, read_body, renewal_agent,
 };
-use crate::debug;
 use crate::post::parse_x_datetime;
+use crate::{debug, warn};
 
 const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+pub const ISSUER: &str = "https://auth.openai.com";
+const REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
+/// The public OAuth client id of the Codex CLI, which issued the stored token.
+pub const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+const REFRESH_MARGIN_SECS: i64 = 300;
 const MAX_LOGS_SCANNED: usize = 30;
 const TAIL_CHUNK: u64 = 64 * 1024;
 
@@ -122,7 +128,7 @@ pub fn parse_live(payload: &Value, now: DateTime<Utc>) -> Result<Usage> {
 
 /// The claims of a JWT, read without checking its signature: only for showing
 /// who signed in, never for trusting anything.
-fn jwt_claims(token: &str) -> Option<Value> {
+pub fn jwt_claims(token: &str) -> Option<Value> {
     use base64::Engine as _;
     let payload = token.split('.').nth(1)?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -143,9 +149,8 @@ pub fn account(codex_home: &Path) -> Option<Account> {
     })
 }
 
-pub fn fetch_live(codex_home: &Path) -> Result<Usage> {
-    let auth_path = codex_home.join("auth.json");
-    let raw = fs::read_to_string(&auth_path).map_err(|e| {
+fn read_auth(auth_path: &Path) -> Result<Value> {
+    let raw = fs::read_to_string(auth_path).map_err(|e| {
         fail(
             ErrorKind::SignIn,
             format!(
@@ -154,12 +159,15 @@ pub fn fetch_live(codex_home: &Path) -> Result<Usage> {
             ),
         )
     })?;
-    let auth: Value = serde_json::from_str(&raw)
-        .with_context(|| format!("cannot parse {}", auth_path.display()))?;
-    let token = auth
-        .pointer("/tokens/access_token")
+    serde_json::from_str(&raw)
+        .with_context(|| format!("cannot parse {}", auth_path.display()))
+}
+
+fn access_token(auth: &Value, auth_path: &Path) -> Result<String> {
+    auth.pointer("/tokens/access_token")
         .and_then(Value::as_str)
         .filter(|t| !t.is_empty())
+        .map(str::to_string)
         .ok_or_else(|| {
             fail(
                 ErrorKind::SignIn,
@@ -168,12 +176,132 @@ pub fn fetch_live(codex_home: &Path) -> Result<Usage> {
                     auth_path.display()
                 ),
             )
-        })?;
+        })
+}
 
+/// Expired or about to: the access token is a JWT with an `exp` claim.
+fn expires_within(token: &str, seconds: i64) -> bool {
+    jwt_claims(token)
+        .and_then(|c| c.get("exp")?.as_i64())
+        .is_some_and(|exp| exp - Utc::now().timestamp() < seconds)
+}
+
+fn expires_soon(token: &str) -> bool {
+    expires_within(token, REFRESH_MARGIN_SECS)
+}
+
+/// Renews the access token in `auth.json` the way the Codex CLI does, under
+/// the same kind of lock as the Claude renewal. `rejected` is a token the usage
+/// endpoint just refused: renew unless another process already replaced it.
+/// Returns the token with the account it belongs to, both read under the
+/// lock, since a new sign-in may have replaced the account too.
+fn renew(auth_path: &Path, rejected: Option<&str>) -> Result<(String, Option<String>)> {
+    let _lock = Lock::acquire(auth_path)?;
+    let mut auth = read_auth(auth_path)?;
+    let current = access_token(&auth, auth_path)?;
+    let replaced = rejected.is_some_and(|bad| bad != current);
+    if replaced || (rejected.is_none() && !expires_soon(&current)) {
+        return Ok((current, account_id(&auth)));
+    }
+    // A token that still works is used until the server refuses it, even
+    // with nothing to renew it by.
+    let still_works = rejected.is_none() && !expires_within(&current, 0);
+    let Some(refresh_token) = auth
+        .pointer("/tokens/refresh_token")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+    else {
+        if still_works {
+            return Ok((current, account_id(&auth)));
+        }
+        return Err(fail(
+            ErrorKind::SignIn,
+            "the Codex sign-in has no refresh token",
+        ));
+    };
+    let tokens = match request_tokens(
+        REFRESH_URL,
+        &serde_json::json!({
+            "client_id": CLIENT_ID,
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "scope": "openid profile email",
+        }),
+    ) {
+        Ok(tokens) => tokens,
+        // Early renewal is a courtesy: a token that still works is used, and
+        // a refusal of it renews again.
+        Err(e) if still_works => {
+            warn!("cannot renew the Codex token yet, using the current one: {e:#}");
+            return Ok((current, account_id(&auth)));
+        }
+        Err(e) => return Err(e),
+    };
+    if tokens
+        .get("access_token")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        if still_works {
+            warn!("the Codex token renewal gave no access token, using the current one");
+            return Ok((current, account_id(&auth)));
+        }
+        bail!("the Codex token renewal gave no access token");
+    }
+    let entry = auth
+        .get_mut("tokens")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| anyhow!("auth.json lost its tokens"))?;
+    for key in ["id_token", "access_token", "refresh_token"] {
+        if let Some(value) = tokens
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+        {
+            entry.insert(key.into(), Value::from(value));
+        }
+    }
+    auth["last_refresh"] = Value::from(Utc::now().to_rfc3339());
+    write_private(auth_path, &serde_json::to_string_pretty(&auth)?)?;
+    debug!("renewed the Codex token in {}", auth_path.display());
+    Ok((access_token(&auth, auth_path)?, account_id(&auth)))
+}
+
+fn account_id(auth: &Value) -> Option<String> {
+    auth.pointer("/tokens/account_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// POSTs a token request as JSON and returns the answer, mapping a refusal
+/// to a sign-in error.
+fn request_tokens(url: &str, body: &Value) -> Result<Value> {
+    debug!("POST {url}");
+    let mut response = renewal_agent()
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .send(body.to_string())
+        .map_err(|e| network_error("auth.openai.com", e))?;
+    let status = response.status().as_u16();
+    let text = read_body("auth.openai.com", response.body_mut())?;
+    match status {
+        200..=299 => serde_json::from_str(&text).context("token response is not JSON"),
+        400 | 401 => Err(fail(ErrorKind::SignIn, "the Codex sign-in has expired")),
+        429 => Err(fail(
+            ErrorKind::RateLimited,
+            "token renewal rate limited (HTTP 429)",
+        )),
+        _ => bail!("token renewal failed: HTTP {status}"),
+    }
+}
+
+fn call_usage(token: &str, account: Option<&str>) -> Result<(u16, String)> {
     let mut request = http_agent()
         .get(USAGE_URL)
         .header("Authorization", format!("Bearer {token}"));
-    if let Some(account) = auth.pointer("/tokens/account_id").and_then(Value::as_str) {
+    if let Some(account) = account {
         request = request.header("ChatGPT-Account-Id", account);
     }
     debug!("GET {USAGE_URL}");
@@ -187,6 +315,24 @@ pub fn fetch_live(codex_home: &Path) -> Result<Usage> {
             format!("reading usage response failed: {e}"),
         )
     })?;
+    Ok((status, body))
+}
+
+/// `renew`: the sign-in is tokensonar's own, so an expiring token is renewed
+/// here; the Codex CLI renews its own file itself.
+pub fn fetch_live(codex_home: &Path, renew_token: bool) -> Result<Usage> {
+    let auth_path = codex_home.join("auth.json");
+    let auth = read_auth(&auth_path)?;
+    let mut account = account_id(&auth);
+    let mut token = access_token(&auth, &auth_path)?;
+    if renew_token && expires_soon(&token) {
+        (token, account) = renew(&auth_path, None)?;
+    }
+    let (mut status, mut body) = call_usage(&token, account.as_deref())?;
+    if renew_token && status == 401 {
+        (token, account) = renew(&auth_path, Some(&token))?;
+        (status, body) = call_usage(&token, account.as_deref())?;
+    }
     match status {
         200..=299 => {}
         401 | 403 => {
@@ -329,12 +475,16 @@ pub fn latest_from_logs(codex_home: &Path) -> Result<Usage> {
 
 /// Live numbers when chatgpt.com answers, else the newest session log, which
 /// records the limits Codex saw on its last request.
-pub fn current(codex_home: &Path) -> Result<Usage> {
-    let live = match fetch_live(codex_home) {
+pub fn current(codex_home: &Path, renew_token: bool) -> Result<Usage> {
+    let live = match fetch_live(codex_home, renew_token) {
         Ok(usage) => return Ok(usage),
         Err(e) => e,
     };
     debug!("live Codex usage failed: {live:#}");
+    // A sign-in made with `tokensonar login` has no Codex session logs.
+    if renew_token {
+        return Err(live);
+    }
     match latest_from_logs(codex_home) {
         Ok(mut usage) => {
             usage.live_error = Some(format!("{live:#}"));
@@ -353,6 +503,54 @@ mod tests {
     use crate::usage::tests::at;
     use serde_json::json;
     use std::time::Duration;
+
+    fn jwt(claims: &Value) -> String {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        format!("h.{}.s", b64.encode(claims.to_string()))
+    }
+
+    #[test]
+    fn renewal_keeps_a_valid_or_replaced_token() {
+        let soon = jwt(&json!({"exp": Utc::now().timestamp() + 60}));
+        let later = jwt(&json!({"exp": Utc::now().timestamp() + 86_400}));
+        assert!(expires_soon(&soon));
+        assert!(!expires_soon(&later));
+        assert!(!expires_soon("opaque"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        fs::write(
+            &path,
+            json!({"tokens": {"access_token": later, "refresh_token": "r"}}).to_string(),
+        )
+        .unwrap();
+        // Not expiring and not refused: kept, with no request.
+        assert_eq!(renew(&path, None).unwrap().0, later);
+        // Refused, but another process already replaced it: the new one.
+        assert_eq!(renew(&path, Some("old")).unwrap().0, later);
+        // The lock is free again.
+        fs::File::options()
+            .write(true)
+            .open(dir.path().join("auth.json.tokensonar-lock"))
+            .unwrap()
+            .try_lock()
+            .unwrap();
+
+        // Nothing to renew with: used while it works, a sign-in once refused.
+        fs::write(&path, json!({"tokens": {"access_token": soon}}).to_string()).unwrap();
+        assert_eq!(renew(&path, None).unwrap().0, soon);
+        let err = renew(&path, Some(&soon)).unwrap_err();
+        assert_eq!(error_kind(&err), ErrorKind::SignIn);
+        let expired = jwt(&json!({"exp": Utc::now().timestamp() - 60}));
+        fs::write(
+            &path,
+            json!({"tokens": {"access_token": expired}}).to_string(),
+        )
+        .unwrap();
+        let err = renew(&path, None).unwrap_err();
+        assert_eq!(error_kind(&err), ErrorKind::SignIn);
+    }
 
     #[test]
     fn reads_the_account_from_the_id_token() {
@@ -455,10 +653,10 @@ mod tests {
     #[test]
     fn missing_auth_is_a_sign_in_error() {
         let home = tempfile::tempdir().unwrap();
-        let err = current(home.path()).unwrap_err();
+        let err = current(home.path(), false).unwrap_err();
         assert_eq!(error_kind(&err), ErrorKind::SignIn);
         fs::write(home.path().join("auth.json"), r#"{"OPENAI_API_KEY": "x"}"#).unwrap();
-        let err = fetch_live(home.path()).unwrap_err();
+        let err = fetch_live(home.path(), false).unwrap_err();
         assert_eq!(error_kind(&err), ErrorKind::SignIn);
         assert!(err.to_string().contains("API-key mode"), "{err}");
     }

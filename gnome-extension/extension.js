@@ -5,7 +5,8 @@
 //
 // All data comes from `tokensonar usage --json` (schema 4, the Rust tool);
 // this file only draws it. Each entry of `profiles` is one sign-in:
-// {provider, name, home, sign_in{argv, env}, report | error{kind, message}}.
+// {provider, name, home, usage_file, connected, sign_in_ends_at,
+// sign_in{argv, env}, report | error{kind, message}}.
 // A report has windows[].{label, used_percent, window_seconds, resets_at,
 // pace_percent, projected_percent, runs_out_in_seconds, level,
 // projected_level}, headline,
@@ -36,6 +37,8 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {alertsStatus, configPath, findBinary, readEnv, toolError} from './shared.js';
 
 const SUPPORTED_SCHEMA = 4;
+// A connected sign-in is announced this long before it stops working.
+const SIGN_IN_REMINDER_SECONDS = 3 * 86400;
 // Running out this close to the reset reads as "just before reset", the
 // same as the terminal report.
 const JUST_BEFORE_RESET_SECONDS = 1800;
@@ -569,7 +572,8 @@ class Store {
         this._listeners = new Map();
         this._nextListener = 1;
 
-        for (const key of ['providers', 'profiles', 'binary-path', 'config-file'])
+        // `sign-ins-changed`: Settings connected or signed out of an account.
+        for (const key of ['providers', 'profiles', 'binary-path', 'config-file', 'sign-ins-changed'])
             settings.connectObject(`changed::${key}`, () => this.refresh({again: true}), this);
         settings.connectObject('changed::refresh-interval', () => this._startRefreshTimer(), this);
         this._startRefreshTimer();
@@ -931,6 +935,12 @@ class Indicator extends PanelMenu.Button {
         const profile = this._selected();
         if (!profile)
             return;
+        // A sign-in of tokensonar's own is made again in Settings.
+        if (profile.connected) {
+            this.menu.close();
+            this._store.openPreferences('profiles');
+            return;
+        }
         try {
             launchInTerminal(profile.sign_in.argv, profile.sign_in.env);
         } catch (e) {
@@ -1112,10 +1122,17 @@ class Indicator extends PanelMenu.Button {
             problems.push(profile.error.message);
         else if (report?.live_error)
             problems.push(`Live: ${report.live_error}`);
+        const endsIn = profile?.connected ? secondsUntil(profile.sign_in_ends_at, nowMs) : null;
+        const endingSoon = !profile?.error && endsIn !== null && endsIn < SIGN_IN_REMINDER_SECONDS;
+        if (endingSoon) {
+            problems.push(endsIn > 0
+                ? `Sign-in ends on ${localTime(profile.sign_in_ends_at, '%a %-d %b')}. Connect again in Settings.`
+                : `Sign-in ended on ${localTime(profile.sign_in_ends_at, '%-d %b')}. Connect again in Settings.`);
+        }
         this._errorLabel.visible = problems.length > 0;
         this._errorLabel.text = problems.join('\n');
-        this._signInButton.visible = profile?.error?.kind === 'sign_in';
-        this._signInButton.label = `Sign in to ${provider?.title ?? ''}`;
+        this._signInButton.visible = profile?.error?.kind === 'sign_in' || endingSoon;
+        this._signInButton.label = profile?.connected ? 'Connect again' : `Sign in to ${provider?.title ?? ''}`;
 
         const hasReport = Boolean(report);
         const showPosts = hasReport && this._settings.get_strv('reset-post-providers').includes(profile.provider);
@@ -1134,7 +1151,7 @@ class Indicator extends PanelMenu.Button {
         }
 
         // When the numbers were measured; the footer says when we last asked.
-        const sources = {live: 'live', session_log: 'session log', cache: 'cached'};
+        const sources = {live: 'live', session_log: 'session log', cache: 'cached', file: 'usage file'};
         this._subtitle.text = `${sources[report.source.kind] ?? report.source.kind} · ${clockTime(report.observed_at)}`;
 
         const elapsed = (nowMs - Date.parse(this._store.overview.generated_at)) / 1000;

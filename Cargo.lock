@@ -1130,6 +1130,7 @@ dependencies = [
  "base64",
  "chrono",
  "lettre",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",

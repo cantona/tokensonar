@@ -2,35 +2,32 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Local, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::files::{Lock, write_private};
 use super::{
     Account, ErrorKind, Level, Source, Spend, Usage, Window, error_kind, fail,
-    http_agent, network_error, non_blank,
+    http_agent, network_error, non_blank, read_body, renewal_agent,
 };
 use crate::{debug, warn};
 
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
-const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
+pub const PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
+pub const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 /// The public OAuth client id of Claude Code, which issued the stored token.
-const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+pub const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+pub const BETA_HEADER: &str = "oauth-2025-04-20";
 const REFRESH_MARGIN_SECS: i64 = 300;
 /// A cached answer this young is shown without asking again; the endpoint
 /// rate-limits callers that poll it often.
 const FRESH_FOR_SECS: i64 = 60;
 const RATE_LIMIT_BACKOFF_SECS: i64 = 300;
 const SHOW_CACHE_FOR_HOURS: i64 = 24;
-const LOCK_WAIT: Duration = Duration::from_secs(10);
-/// A renewal holds the lock for at most the 8-second refresh timeout plus a
-/// write, so a lock older than this was left behind by a crash.
-const LOCK_STALE: Duration = Duration::from_secs(15);
 const SESSION_SECONDS: u64 = 18_000;
 const WEEK_SECONDS: u64 = 604_800;
 
@@ -48,6 +45,8 @@ struct OauthAccount {
     email_address: Option<String>,
     #[serde(rename = "organizationName")]
     organization_name: Option<String>,
+    #[serde(rename = "accountUuid")]
+    account_uuid: Option<String>,
 }
 
 /// Claude Code keeps its settings in `.claude.json` inside a config directory
@@ -63,12 +62,31 @@ fn config_paths(home: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// Name, email and organization of the signed-in account.
-pub fn account(home: &Path) -> Option<Account> {
+/// The signed-in account's id: None while `.claude.json` cannot be read
+/// (being rewritten, say), Some(None) when it names none.
+pub(crate) fn account_id(home: &Path) -> Option<Option<String>> {
+    for path in config_paths(home) {
+        let raw = match fs::read(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        let config: ClaudeConfig = serde_json::from_slice(&raw).ok()?;
+        return Some(config.oauth_account.and_then(|a| a.account_uuid));
+    }
+    Some(None)
+}
+
+fn oauth_account(home: &Path) -> Option<OauthAccount> {
     let config: ClaudeConfig = config_paths(home)
         .iter()
         .find_map(|path| serde_json::from_slice(&fs::read(path).ok()?).ok())?;
-    let oauth = config.oauth_account?;
+    config.oauth_account
+}
+
+/// Name, email and organization of the signed-in account.
+pub fn account(home: &Path) -> Option<Account> {
+    let oauth = oauth_account(home)?;
     Some(Account {
         name: non_blank(oauth.display_name.as_deref()),
         email: non_blank(oauth.email_address.as_deref()),
@@ -76,8 +94,20 @@ pub fn account(home: &Path) -> Option<Account> {
     })
 }
 
-fn credentials_path(home: &Path) -> PathBuf {
+pub fn credentials_path(home: &Path) -> PathBuf {
     home.join(".credentials.json")
+}
+
+/// The day a sign-in made with `tokensonar login` stops working, as the token
+/// endpoint last reported it; a renewal records the date it reports.
+pub fn sign_in_ends_at(home: &Path) -> Option<DateTime<Utc>> {
+    let credentials: Value =
+        serde_json::from_slice(&fs::read(credentials_path(home)).ok()?).ok()?;
+    let millis = credentials
+        .pointer("/claudeAiOauth/refreshTokenExpiresAt")?
+        .as_i64()
+        .filter(|ms| *ms > 0)?;
+    Utc.timestamp_millis_opt(millis).single()
 }
 
 fn sign_in_error(message: String) -> anyhow::Error {
@@ -156,89 +186,15 @@ pub fn plan_label(oauth: &Value) -> Option<String> {
     Some(label)
 }
 
-/// Removes the lock directory when dropped.
-struct Lock {
-    path: PathBuf,
-}
-
-impl Lock {
-    fn acquire(target: &Path) -> Result<Self> {
-        let mut path = target.as_os_str().to_owned();
-        path.push(".lock");
-        let path = PathBuf::from(path);
-        let started = Instant::now();
-        loop {
-            match fs::create_dir(&path) {
-                Ok(()) => return Ok(Self { path }),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("cannot create {}", path.display()));
-                }
-            }
-            let age = fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|m| SystemTime::now().duration_since(m).ok());
-            if age.is_some_and(|age| age > LOCK_STALE) {
-                warn!("removing stale lock {}", path.display());
-                // Another process may have removed it first; the next create_dir decides.
-                let _ = fs::remove_dir(&path);
-                continue;
-            }
-            if started.elapsed() > LOCK_WAIT {
-                bail!(
-                    "{} is held by another process; try again shortly",
-                    path.display()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        if let Err(e) = fs::remove_dir(&self.path) {
-            warn!("cannot remove {}: {e}", self.path.display());
-        }
-    }
-}
-
-/// Writes next to the target and renames over it, so a reader never sees half
-/// a file and the tokens are never readable by others.
-fn write_private(path: &Path, body: &str) -> Result<()> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tokensonar.tmp");
-    let temporary = PathBuf::from(temporary);
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options
-        .open(&temporary)
-        .with_context(|| format!("cannot write {}", temporary.display()))?;
-    file.write_all(body.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&temporary, path)
-        .with_context(|| format!("cannot replace {}", path.display()))
-}
-
 struct Refreshed {
     access_token: String,
     refresh_token: Option<String>,
     expires_in: Option<i64>,
+    refresh_token_expires_in: Option<i64>,
 }
 
 fn request_refresh(refresh_token: &str) -> Result<Refreshed> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        // Bounds how long the lock is held; see LOCK_STALE.
-        .timeout_global(Some(Duration::from_secs(8)))
-        .http_status_as_error(false)
-        .user_agent(concat!("tokensonar/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into();
+    let agent = renewal_agent();
     let body = json!({
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
@@ -252,7 +208,7 @@ fn request_refresh(refresh_token: &str) -> Result<Refreshed> {
         .send(body.to_string())
         .map_err(|e| network_error("platform.claude.com", e))?;
     let status = response.status().as_u16();
-    let body = response.body_mut().read_to_string().unwrap_or_default();
+    let body = read_body("platform.claude.com", response.body_mut())?;
     match status {
         200..=299 => {}
         400 | 401 => {
@@ -277,6 +233,9 @@ fn request_refresh(refresh_token: &str) -> Result<Refreshed> {
             .to_string(),
         refresh_token: text(&answer, "refresh_token").map(str::to_string),
         expires_in: answer.get("expires_in").and_then(Value::as_i64),
+        refresh_token_expires_in: answer
+            .get("refresh_token_expires_in")
+            .and_then(Value::as_i64),
     })
 }
 
@@ -332,7 +291,18 @@ fn session(home: &Path, now: DateTime<Utc>, rejected: Option<&str>) -> Result<Se
         }
         return session_from(current, &path);
     };
-    let fresh = request_refresh(refresh_token)?;
+    let fresh = match request_refresh(refresh_token) {
+        Ok(fresh) => fresh,
+        // Early renewal is a courtesy: a token that still works is used, and
+        // a refusal of it renews again.
+        Err(e)
+            if rejected.is_none() && expires_at(current).is_some_and(|at| at > now) =>
+        {
+            warn!("cannot renew the Claude token yet, using the current one: {e:#}");
+            return session_from(current, &path);
+        }
+        Err(e) => return Err(e),
+    };
     let entry = credentials
         .get_mut("claudeAiOauth")
         .and_then(Value::as_object_mut)
@@ -344,6 +314,17 @@ fn session(home: &Path, now: DateTime<Utc>, rejected: Option<&str>) -> Result<Se
     if let Some(seconds) = fresh.expires_in {
         let expires = Utc::now() + chrono::Duration::seconds(seconds);
         entry.insert("expiresAt".into(), json!(expires.timestamp_millis()));
+    }
+    // Updated only where the file already records it, as Claude Code
+    // writes it too; a file without it keeps its shape.
+    if let Some(seconds) = fresh.refresh_token_expires_in
+        && entry.contains_key("refreshTokenExpiresAt")
+    {
+        let ends = Utc::now() + chrono::Duration::seconds(seconds);
+        entry.insert(
+            "refreshTokenExpiresAt".into(),
+            json!(ends.timestamp_millis()),
+        );
     }
     write_private(&path, &serde_json::to_string(&credentials)?)?;
     debug!("refreshed the Claude token in {}", path.display());
@@ -362,7 +343,7 @@ fn call_usage(token: &str) -> Result<Answer> {
     let mut response = http_agent()
         .get(USAGE_URL)
         .header("Authorization", format!("Bearer {token}"))
-        .header("anthropic-beta", "oauth-2025-04-20")
+        .header("anthropic-beta", BETA_HEADER)
         .header("anthropic-version", "2023-06-01")
         .header("Accept", "application/json")
         .call()
@@ -387,7 +368,30 @@ fn call_usage(token: &str) -> Result<Answer> {
         // would rotate the refresh token on every refresh for nothing.
         401 => Ok(Answer::Unauthorized),
         429 => Ok(Answer::RateLimited { retry_after }),
-        _ => bail!("usage request failed: HTTP {status}"),
+        _ => Err(refused(status, &body)),
+    }
+}
+
+/// The API's own words for a refusal, e.g. an account with no active
+/// subscription, which a bare status code would not explain.
+fn api_message(body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let message = value
+        .pointer("/error/message")
+        .or_else(|| value.get("message"))
+        .or_else(|| value.get("error"))
+        .and_then(Value::as_str)?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!message.is_empty()).then(|| message.chars().take(300).collect())
+}
+
+fn refused(status: u16, body: &str) -> anyhow::Error {
+    match (status, api_message(body)) {
+        (403, Some(message)) => anyhow!("Claude refused usage: {message}"),
+        (_, Some(message)) => anyhow!("usage request failed: HTTP {status}: {message}"),
+        (_, None) => anyhow!("usage request failed: HTTP {status}"),
     }
 }
 
@@ -613,6 +617,10 @@ pub fn parse(
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Cache {
+    /// The account the answer is for: a sign-in to another account in the
+    /// same folder must not be shown its numbers.
+    #[serde(default)]
+    account: Option<String>,
     saved_at: Option<DateTime<Utc>>,
     plan: Option<String>,
     payload: Option<Value>,
@@ -682,7 +690,17 @@ fn rate_limited(until: DateTime<Utc>) -> anyhow::Error {
 }
 
 pub fn current(home: &Path, cache_path: &Path, now: DateTime<Utc>) -> Result<Usage> {
+    // Read before the request, so an answer for an account that was
+    // replaced meanwhile is saved under the old one and not used again.
     let mut cache = load_cache(cache_path);
+    // Unreadable for a moment: the cache stays as it is.
+    let account = account_id(home).unwrap_or_else(|| cache.account.clone());
+    if cache.account != account {
+        cache = Cache {
+            account: account.clone(),
+            ..Cache::default()
+        };
+    }
     if let Some(until) = cache.retry_after.filter(|t| *t > now) {
         return from_cache(&cache, now, rate_limited(until));
     }
@@ -699,6 +717,7 @@ pub fn current(home: &Path, cache_path: &Path, now: DateTime<Utc>) -> Result<Usa
             save_cache(
                 cache_path,
                 &Cache {
+                    account,
                     saved_at: Some(now),
                     plan,
                     payload: Some(payload),
@@ -819,6 +838,27 @@ mod tests {
     }
 
     #[test]
+    fn refusals_carry_the_api_message() {
+        let body = r#"{"type": "error", "error": {"type": "permission_error", "message": "This account has no\n active subscription."}}"#;
+        assert_eq!(
+            refused(403, body).to_string(),
+            "Claude refused usage: This account has no active subscription."
+        );
+        assert_eq!(
+            refused(500, r#"{"message": "boom"}"#).to_string(),
+            "usage request failed: HTTP 500: boom"
+        );
+        assert_eq!(
+            refused(403, "<html>").to_string(),
+            "usage request failed: HTTP 403"
+        );
+        assert_eq!(
+            refused(502, r#"{"error": {"message": "  "}}"#).to_string(),
+            "usage request failed: HTTP 502"
+        );
+    }
+
+    #[test]
     fn labels_plans() {
         let plan = |kind: &str, tier: &str| {
             plan_label(&json!({"subscriptionType": kind, "rateLimitTier": tier}))
@@ -857,7 +897,13 @@ mod tests {
         // Not unwrap_err: Session holds a token and has no Debug on purpose.
         let err = session(dir.path(), at(10_000), Some("old")).err().unwrap();
         assert_eq!(error_kind(&err), ErrorKind::SignIn);
-        assert!(!dir.path().join(".credentials.json.lock").exists());
+        // The lock is free again.
+        fs::File::options()
+            .write(true)
+            .open(dir.path().join(".credentials.json.tokensonar-lock"))
+            .unwrap()
+            .try_lock()
+            .unwrap();
     }
 
     #[test]
@@ -874,6 +920,7 @@ mod tests {
     fn cached(dir: &Path, saved_at: i64, retry_after: Option<i64>) -> PathBuf {
         let path = dir.join("cache.json");
         let cache = Cache {
+            account: None,
             saved_at: Some(at(saved_at)),
             plan: Some("Pro".into()),
             payload: Some(json!({"five_hour": {"utilization": 7, "resets_at": null}})),
@@ -907,28 +954,18 @@ mod tests {
     }
 
     #[test]
-    fn lock_is_exclusive_and_released() {
+    fn another_accounts_cache_is_not_used() {
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join(".credentials.json");
-        let lock = Lock::acquire(&target).unwrap();
-        assert!(dir.path().join(".credentials.json.lock").is_dir());
-        drop(lock);
-        assert!(!dir.path().join(".credentials.json.lock").exists());
-    }
-
-    #[test]
-    fn private_write_replaces_with_mode_600() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("f.json");
-        fs::write(&path, "old").unwrap();
-        write_private(&path, "new").unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
+        let path = cached(dir.path(), 1000, Some(5000));
+        // The folder now holds a sign-in to another account, and no token:
+        // the old account's backoff and numbers are not shown for it.
+        fs::write(
+            dir.path().join(".claude.json"),
+            json!({"oauthAccount": {"accountUuid": "new"}}).to_string(),
+        )
+        .unwrap();
+        let err = current(dir.path(), &path, at(2000)).unwrap_err();
+        assert_eq!(error_kind(&err), ErrorKind::SignIn);
     }
 
     #[test]

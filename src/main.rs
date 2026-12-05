@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 mod config;
+mod login;
 mod mail;
 mod post;
 mod provider;
@@ -17,6 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
+use chrono::{DateTime, Utc};
+use serde::Serialize;
 
 use config::{Config, UsageSettings};
 use mail::Mailer;
@@ -56,7 +59,9 @@ const USAGE: &str = "\
 Usage:
   tokensonar [watch] [--once | --daemon | --test-email] [--dry-run]
   tokensonar usage [--json] [--no-account] [--provider NAME]... [--profile SPEC]...
-  tokensonar profiles [--json] [--provider NAME]...
+  tokensonar profiles [--json] [--provider NAME]... [--profile SPEC]...
+  tokensonar login codex|claude [--name NAME] [--code] [--no-browser] [--json]
+  tokensonar logout codex|claude [--name NAME]
 Common options: [--env-file PATH] [--verbose]
 
 Shows Codex and Claude usage limits, and watches X accounts for news about
@@ -73,11 +78,20 @@ Commands:
     --json          print it as JSON
     --no-account    leave out the signed-in account (name, email, organization)
     --provider NAME codex or claude; repeat for both (default: both)
-    --profile SPEC  a sign-in directory, PROVIDER:PATH or PROVIDER:NAME=PATH;
-                    repeatable; replaces the detected ones
+    --profile SPEC  a sign-in directory, PROVIDER:PATH or PROVIDER:NAME=PATH,
+                    or a usage file, PROVIDER:NAME=file:PATH; repeatable;
+                    replaces the detected ones
   profiles          list the sign-ins usage shows: PROFILES from the settings,
                     else the detected ones (~/.codex*, ~/.claude*, CODEX_HOME,
-                    CLAUDE_CONFIG_DIR)
+                    CLAUDE_CONFIG_DIR, and those made with login)
+  login             sign in to Codex or Claude in the browser, without their
+                    command-line tools; detected like the other sign-ins
+    --name NAME     a name for this sign-in (default: connected)
+    --code          for a browser that cannot reach this machine: paste a code
+                    (Claude) or enter one at a web page (Codex)
+    --no-browser    print the address instead of opening the browser
+    --json          report progress as JSON lines
+  logout            remove a sign-in made with login
 
   --env-file PATH   settings file (default ./.env, else ~/.config/tokensonar/config.env)
   --verbose         show debug logs
@@ -89,6 +103,8 @@ enum Command {
     Watch,
     Usage,
     Profiles,
+    Login,
+    Logout,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +125,11 @@ struct Args {
     env_file: Option<PathBuf>,
     providers: Vec<Provider>,
     profiles: Vec<Profile>,
+    /// The provider `login` and `logout` act on.
+    account_provider: Option<Provider>,
+    name: Option<String>,
+    code: bool,
+    no_browser: bool,
 }
 
 enum Parsed {
@@ -117,12 +138,26 @@ enum Parsed {
     Version,
 }
 
+impl Command {
+    fn name(self) -> &'static str {
+        match self {
+            Command::Watch => "watch",
+            Command::Usage => "usage",
+            Command::Profiles => "profiles",
+            Command::Login => "login",
+            Command::Logout => "logout",
+        }
+    }
+}
+
 fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Parsed> {
     let mut iter = argv.into_iter().peekable();
     let command = match iter.peek().map(String::as_str) {
         Some("watch") => Command::Watch,
         Some("usage") => Command::Usage,
         Some("profiles") => Command::Profiles,
+        Some("login") => Command::Login,
+        Some("logout") => Command::Logout,
         Some(other) if !other.starts_with('-') => {
             bail!("unknown command {other:?}\n\n{USAGE}")
         }
@@ -143,23 +178,38 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Parsed> {
         env_file: None,
         providers: Vec::new(),
         profiles: Vec::new(),
+        account_provider: None,
+        name: None,
+        code: false,
+        no_browser: false,
     };
+    let takes_provider = matches!(command, Command::Login | Command::Logout);
     while let Some(arg) = iter.next() {
-        let watch_only = matches!(
-            arg.as_str(),
-            "--once" | "--daemon" | "--test-email" | "--dry-run"
-        );
-        if watch_only && command != Command::Watch {
-            bail!("{arg} only applies to the watch command");
+        // login and logout name the provider anywhere among the options.
+        if takes_provider && !arg.starts_with('-') && args.account_provider.is_none() {
+            args.account_provider = Some(Provider::parse(&arg)?);
+            continue;
         }
-        let usage_only = matches!(arg.as_str(), "--json" | "--provider" | "--profile");
-        if usage_only && command == Command::Watch {
-            bail!("{arg} only applies to the usage and profiles commands");
-        }
-        if matches!(arg.as_str(), "--profile" | "--no-account")
-            && command != Command::Usage
-        {
-            bail!("{arg} only applies to the usage command");
+        use Command::*;
+        let allowed: &[Command] = match arg.as_str() {
+            "--once" | "--daemon" | "--test-email" | "--dry-run" => &[Watch],
+            "--json" => &[Usage, Profiles, Login],
+            "--provider" | "--profile" => &[Usage, Profiles],
+            "--no-account" => &[Usage],
+            "--name" => &[Login, Logout],
+            "--code" | "--no-browser" => &[Login],
+            _ => &[Watch, Usage, Profiles, Login, Logout],
+        };
+        if !allowed.contains(&command) {
+            let names: Vec<&str> = allowed.iter().map(|c| c.name()).collect();
+            let names = match names.split_last() {
+                Some((last, [])) => format!("the {last} command"),
+                Some((last, rest)) => {
+                    format!("the {} and {last} commands", rest.join(", "))
+                }
+                None => "no command".to_string(),
+            };
+            bail!("{arg} only applies to {names}");
         }
         let selected = match arg.as_str() {
             "--once" => Some(Mode::Once),
@@ -175,6 +225,22 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Parsed> {
             }
             "--no-account" => {
                 args.no_account = true;
+                None
+            }
+            "--code" => {
+                args.code = true;
+                None
+            }
+            "--no-browser" => {
+                args.no_browser = true;
+                None
+            }
+            "--name" => {
+                let Some(name) = iter.next() else {
+                    bail!("--name needs a name")
+                };
+                login::check_name(&name)?;
+                args.name = Some(name);
                 None
             }
             "--verbose" => {
@@ -221,6 +287,9 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Parsed> {
             }
             mode = Some(selected);
         }
+    }
+    if takes_provider && args.account_provider.is_none() {
+        bail!("{USAGE}\n\nlogin and logout need codex or claude");
     }
     args.mode = mode.unwrap_or(Mode::Once);
     Ok(Parsed::Run(args))
@@ -287,7 +356,9 @@ fn selected_profiles(args: &Args, settings: &UsageSettings) -> Result<Vec<Profil
 fn run_usage(args: &Args, settings: &UsageSettings) -> Result<()> {
     let profiles = selected_profiles(args, settings)?;
     if profiles.is_empty() {
-        bail!("no Codex or Claude sign-in found; sign in with `codex login` or `claude`");
+        bail!(
+            "no Codex or Claude sign-in found; sign in with `codex login`, `claude` or `tokensonar login`"
+        );
     }
     // The posts are an extra; a broken state file is the watcher's problem.
     let posts = match StateStore::new(&settings.state_file).load() {
@@ -317,23 +388,70 @@ fn run_usage(args: &Args, settings: &UsageSettings) -> Result<()> {
     Ok(())
 }
 
+/// A profile as `profiles --json` lists it, for the Settings window.
+#[derive(Serialize)]
+struct Listed<'a> {
+    #[serde(flatten)]
+    profile: &'a Profile,
+    spec: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sign_in_ends_at: Option<DateTime<Utc>>,
+}
+
 fn run_profiles(args: &Args, settings: &UsageSettings) -> Result<()> {
     let profiles = selected_profiles(args, settings)?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&profiles)?);
+        let listed: Vec<Listed> = profiles
+            .iter()
+            .map(|profile| Listed {
+                profile,
+                spec: profile.spec(),
+                sign_in_ends_at: profile.sign_in_ends_at(),
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&listed)?);
         return Ok(());
     }
     if profiles.is_empty() {
         println!("no Codex or Claude sign-in found");
     }
     for profile in &profiles {
+        let (path, kind) = match &profile.usage_file {
+            Some(file) => (file.display(), " (usage file)"),
+            None if profile.connected => (profile.home.display(), " (login)"),
+            None => (profile.home.display(), ""),
+        };
         println!(
-            "{:<7} {:<16} {}",
+            "{:<7} {:<16} {path}{kind}",
             profile.provider.id(),
             profile.name,
-            profile.home.display()
         );
     }
+    Ok(())
+}
+
+fn account_provider(args: &Args) -> Result<Provider> {
+    args.account_provider
+        .ok_or_else(|| anyhow::anyhow!("login and logout need codex or claude"))
+}
+
+fn run_login(args: &Args) -> Result<()> {
+    login::login(&login::Options {
+        provider: account_provider(args)?,
+        name: args
+            .name
+            .clone()
+            .unwrap_or_else(|| login::DEFAULT_NAME.to_string()),
+        code: args.code,
+        json: args.json,
+        open_browser: !args.no_browser,
+    })
+}
+
+fn run_logout(args: &Args) -> Result<()> {
+    let name = args.name.as_deref().unwrap_or(login::DEFAULT_NAME);
+    let home = login::logout(account_provider(args)?, name)?;
+    println!("Signed out: removed {}", home.display());
     Ok(())
 }
 
@@ -349,6 +467,8 @@ fn run(args: &Args) -> Result<()> {
         Command::Profiles => {
             run_profiles(args, &UsageSettings::from_env_file(&env_file)?)
         }
+        Command::Login => run_login(args),
+        Command::Logout => run_logout(args),
     }
 }
 
@@ -420,6 +540,8 @@ mod tests {
         assert_eq!(a.mode, Mode::TestEmail);
         assert_eq!(a.env_file, Some(PathBuf::from("/y")));
         assert!(matches!(parse(&["--help"]), Ok(Parsed::Help)));
+        assert!(matches!(parse(&["login", "--help"]), Ok(Parsed::Help)));
+        assert!(matches!(parse(&["logout", "-V"]), Ok(Parsed::Version)));
         assert!(matches!(
             parse(&["usage", "--version"]),
             Ok(Parsed::Version)
@@ -439,7 +561,10 @@ mod tests {
         assert!(args(&["tray"]).is_err());
         assert!(args(&["watch", "--json"]).is_err());
         assert!(args(&["watch", "--provider", "codex"]).is_err());
-        assert!(args(&["profiles", "--profile", "codex:/x"]).is_err());
+        let a = args(&["profiles", "--profile", "codex:n=file:/x.json"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.profiles[0].usage_file, Some(PathBuf::from("/x.json")));
         let a = args(&[
             "usage",
             "--provider",
@@ -463,5 +588,34 @@ mod tests {
         let a = args(&["profiles", "--json"]).unwrap().unwrap();
         assert!(a.command == Command::Profiles && a.json);
         assert!(args(&["status"]).is_err());
+    }
+
+    #[test]
+    fn parses_login_and_logout() {
+        let a = args(&["login", "claude", "--name", "work", "--code", "--json"])
+            .unwrap()
+            .unwrap();
+        assert!(a.command == Command::Login && a.code && a.json && !a.no_browser);
+        assert_eq!(a.account_provider, Some(Provider::Claude));
+        assert_eq!(a.name.as_deref(), Some("work"));
+        let a = args(&["login", "codex", "--no-browser"]).unwrap().unwrap();
+        assert!(a.no_browser && a.name.is_none());
+        assert!(args(&["login"]).is_err());
+        assert!(args(&["login", "--code"]).is_err());
+        assert!(args(&["login", "gemini"]).is_err());
+        assert!(args(&["login", "claude", "--name", "../x"]).is_err());
+        assert!(args(&["login", "claude", "--provider", "codex"]).is_err());
+        let a = args(&["logout", "codex", "--name", "team"])
+            .unwrap()
+            .unwrap();
+        assert!(a.command == Command::Logout && a.name.as_deref() == Some("team"));
+        assert!(args(&["logout", "codex", "--code"]).is_err());
+        assert!(args(&["usage", "--name", "x"]).is_err());
+        // The provider may follow the options.
+        let a = args(&["logout", "--verbose", "--name", "team", "codex"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.account_provider, Some(Provider::Codex));
+        assert!(args(&["login", "claude", "codex"]).is_err());
     }
 }
