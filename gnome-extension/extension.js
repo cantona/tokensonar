@@ -84,7 +84,8 @@ const VERTICAL = parseInt(PACKAGE_VERSION) >= 51
     : {vertical: true};
 
 const WINDOW_NAMES = {'5h': '5-hour', 'Weekly': 'Weekly'};
-const WINDOW_TAGS = {'5h': '5h', 'Weekly': 'W'};
+const SPEND_LABEL = 'Extra usage';
+const WINDOW_TAGS = {'5h': '5h', 'Weekly': 'W', [SPEND_LABEL]: '$'};
 
 // "Weekly · Opus" -> "Opus"; "Code review · Weekly" -> "Code".
 function windowTag(label) {
@@ -281,9 +282,25 @@ function launchInTerminal(argv, env) {
     throw new Error('no terminal found to run the sign-in');
 }
 
+// The extra usage as a window, for an account that has no usage windows
+// (pooled and enterprise seats): the panel shows it instead of nothing.
+function spendWindow(spend) {
+    return {
+        label: SPEND_LABEL,
+        used_percent: spend.percent,
+        window_seconds: 0,
+        resets_at: null,
+        level: spend.level,
+        projected_level: spend.level,
+        spend: true,
+    };
+}
+
 // Picks the windows the panel shows for one report.
 function panelWindows(report, mode) {
     const windows = report.windows;
+    if (!windows.length)
+        return report.spend?.percent != null ? [spendWindow(report.spend)] : [];
     const head = report.headline !== null ? windows[report.headline] : null;
     const find = predicate => windows.find(predicate) ?? head;
     let chosen;
@@ -1022,7 +1039,7 @@ class Indicator extends PanelMenu.Button {
                 if (profile.report) {
                     const windows = panelWindows(profile.report, mode);
                     for (let i = 0; i < windows.length; i++) {
-                        const gauge = new PanelGauge(this._palette, this._settings, windows.length > 1);
+                        const gauge = new PanelGauge(this._palette, this._settings, windows.length > 1 || Boolean(windows[i].spend));
                         entry.gauges.push(gauge);
                         group.add_child(gauge.root);
                     }
@@ -1087,7 +1104,9 @@ class Indicator extends PanelMenu.Button {
         profiles.forEach((profile, i) => {
             const {button, value} = this._pills[i];
             const report = profile.report;
-            const head = report && report.headline !== null ? report.windows[report.headline] : null;
+            const head = report?.headline != null
+                ? report.windows[report.headline]
+                : report ? panelWindows(report, 'headline')[0] ?? null : null;
             button.checked = profileKey(profile) === selectedKey;
             value.text = head ? `${Math.round(shown(head, left).percent)}%` : '!';
             value.set_style(head && head.level !== 'ok'

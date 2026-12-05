@@ -39,6 +39,7 @@ What changed in each release of Token Sonar.
   and shows the day a Claude sign-in ends; the popup reminds you before.
 - Usage files: a profile `provider:name=file:PATH` reads the usage another
   program saved, and reports it as stale after 30 minutes.
+- A pooled account with only extra usage shows its spend as a `$` gauge.
 - When Claude refuses usage (HTTP 403), the popup shows Claude's message.
 
 [Unreleased]: https://github.com/cantona/tokensonar/commits/master
