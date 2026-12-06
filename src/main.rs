@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 mod config;
+mod icons;
 mod login;
 mod mail;
 mod post;
@@ -62,6 +63,7 @@ Usage:
   tokensonar profiles [--json] [--provider NAME]... [--profile SPEC]...
   tokensonar login codex|claude [--name NAME] [--code] [--no-browser] [--json]
   tokensonar logout codex|claude [--name NAME]
+  tokensonar icons fetch
 Common options: [--env-file PATH] [--verbose]
 
 Shows Codex and Claude usage limits, and watches X accounts for news about
@@ -92,6 +94,9 @@ Commands:
     --no-browser    print the address instead of opening the browser
     --json          report progress as JSON lines
   logout            remove a sign-in made with login
+  icons fetch       save the official Claude and Codex logos from thesvg.org
+                    for the GNOME extension to show instead of its own icons;
+                    they are trademarks of their owners, for your own use
 
   --env-file PATH   settings file (default ./.env, else ~/.config/tokensonar/config.env)
   --verbose         show debug logs
@@ -105,6 +110,7 @@ enum Command {
     Profiles,
     Login,
     Logout,
+    Icons,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +136,8 @@ struct Args {
     name: Option<String>,
     code: bool,
     no_browser: bool,
+    /// `icons fetch`, the one thing `icons` does.
+    fetch: bool,
 }
 
 enum Parsed {
@@ -146,6 +154,7 @@ impl Command {
             Command::Profiles => "profiles",
             Command::Login => "login",
             Command::Logout => "logout",
+            Command::Icons => "icons",
         }
     }
 }
@@ -158,6 +167,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Parsed> {
         Some("profiles") => Command::Profiles,
         Some("login") => Command::Login,
         Some("logout") => Command::Logout,
+        Some("icons") => Command::Icons,
         Some(other) if !other.starts_with('-') => {
             bail!("unknown command {other:?}\n\n{USAGE}")
         }
@@ -182,12 +192,17 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Parsed> {
         name: None,
         code: false,
         no_browser: false,
+        fetch: false,
     };
     let takes_provider = matches!(command, Command::Login | Command::Logout);
     while let Some(arg) = iter.next() {
         // login and logout name the provider anywhere among the options.
         if takes_provider && !arg.starts_with('-') && args.account_provider.is_none() {
             args.account_provider = Some(Provider::parse(&arg)?);
+            continue;
+        }
+        if command == Command::Icons && arg == "fetch" && !args.fetch {
+            args.fetch = true;
             continue;
         }
         use Command::*;
@@ -198,7 +213,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Parsed> {
             "--no-account" => &[Usage],
             "--name" => &[Login, Logout],
             "--code" | "--no-browser" => &[Login],
-            _ => &[Watch, Usage, Profiles, Login, Logout],
+            _ => &[Watch, Usage, Profiles, Login, Logout, Icons],
         };
         if !allowed.contains(&command) {
             let names: Vec<&str> = allowed.iter().map(|c| c.name()).collect();
@@ -290,6 +305,9 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Parsed> {
     }
     if takes_provider && args.account_provider.is_none() {
         bail!("{USAGE}\n\nlogin and logout need codex or claude");
+    }
+    if command == Command::Icons && !args.fetch {
+        bail!("{USAGE}\n\nicons needs fetch");
     }
     args.mode = mode.unwrap_or(Mode::Once);
     Ok(Parsed::Run(args))
@@ -469,6 +487,7 @@ fn run(args: &Args) -> Result<()> {
         }
         Command::Login => run_login(args),
         Command::Logout => run_logout(args),
+        Command::Icons => icons::run(),
     }
 }
 
@@ -617,5 +636,15 @@ mod tests {
             .unwrap();
         assert_eq!(a.account_provider, Some(Provider::Codex));
         assert!(args(&["login", "claude", "codex"]).is_err());
+    }
+
+    #[test]
+    fn parses_icons_fetch() {
+        let a = args(&["icons", "fetch", "--verbose"]).unwrap().unwrap();
+        assert!(a.command == Command::Icons && a.fetch && a.verbose);
+        assert!(args(&["icons"]).is_err());
+        assert!(args(&["icons", "fetch", "fetch"]).is_err());
+        assert!(args(&["icons", "fetch", "--json"]).is_err());
+        assert!(args(&["usage", "fetch"]).is_err());
     }
 }

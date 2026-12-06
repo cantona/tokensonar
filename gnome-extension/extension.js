@@ -607,8 +607,14 @@ function keyValueRow(key) {
     return [row, value];
 }
 
+// Where `tokensonar icons fetch` saves the official logos.
+function fetchedIconsDir() {
+    return GLib.build_filenamev([GLib.get_user_data_dir(), 'tokensonar', 'icons']);
+}
+
 // Fetching, timers and notifications, shared by the provider indicators.
-// Listeners get 'data' after a refresh (or its start) and 'tick' every second.
+// Listeners get 'data' after a refresh (or its start), 'tick' every second
+// and 'icons' when fetched logos are added or removed.
 class Store {
     constructor(extension, settings) {
         this._extension = extension;
@@ -631,6 +637,19 @@ class Store {
         this._tickId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => {
             this._emit('tick');
             return GLib.SOURCE_CONTINUE;
+        });
+        // Logos fetched or deleted show at once; one fetch writes several
+        // files, so the panel is rebuilt once they have settled.
+        this._iconsMonitor = Gio.File.new_for_path(fetchedIconsDir())
+            .monitor_directory(Gio.FileMonitorFlags.NONE, null);
+        this._iconsMonitor.connect('changed', () => {
+            if (this._iconsId)
+                GLib.source_remove(this._iconsId);
+            this._iconsId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+                this._iconsId = 0;
+                this._emit('icons');
+                return GLib.SOURCE_REMOVE;
+            });
         });
     }
 
@@ -659,11 +678,18 @@ class Store {
     }
 
     // A `-symbolic` file is recoloured by the shell to match the panel text.
+    // The official logos `tokensonar icons fetch` saved take the place of the
+    // built-in icons. Codex has only a black-and-white one, used for both
+    // styles.
     providerIcon(provider) {
         const entry = PROVIDERS[provider];
         if (!entry)
             return this.icon('tokensonar-symbolic.svg');
-        return this.icon(this.settings.get_string('icon-style') === 'mono' ? entry.monoIcon : entry.icon);
+        const file = this.settings.get_string('icon-style') === 'mono' ? entry.monoIcon : entry.icon;
+        const fetched = [file, entry.monoIcon]
+            .map(name => GLib.build_filenamev([fetchedIconsDir(), name]))
+            .find(path => GLib.file_test(path, GLib.FileTest.IS_REGULAR));
+        return fetched ? Gio.icon_new_for_string(fetched) : this.icon(file);
     }
 
     // `page` is read and cleared by the Settings window, also when it is
@@ -806,10 +832,11 @@ class Store {
 
     destroy() {
         this._cancellable.cancel();
+        this._iconsMonitor.cancel();
         this.settings.disconnectObject(this);
         this._listeners.clear();
         this._source?.destroy();
-        for (const id of [this._refreshId, this._tickId]) {
+        for (const id of [this._refreshId, this._tickId, this._iconsId]) {
             if (id)
                 GLib.source_remove(id);
         }
@@ -866,6 +893,11 @@ class Indicator extends PanelMenu.Button {
         // Every second, but a full render only when a countdown needs it.
         this._listener = store.connect(kind => {
             if (kind === 'data') {
+                this._render();
+                return;
+            }
+            if (kind === 'icons') {
+                this._panelKeys = null;
                 this._render();
                 return;
             }

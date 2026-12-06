@@ -10,7 +10,9 @@ Every icon here is drawn for this project and is under its license
 | `tokensonar.svg` | the Token Sonar logo |
 | `tokensonar-symbolic.svg` | the Token Sonar logo, in black and white |
 
-The Claude and Codex icons are not those services' logos.
+The Claude and Codex icons are not those services' logos. `tokensonar icons
+fetch` downloads the logos from thesvg.org for your own use, and the
+extension then shows them instead.
 
 Claude, Anthropic, Codex and OpenAI are trademarks of their owners. This
 project is not affiliated with or endorsed by Anthropic or OpenAI.

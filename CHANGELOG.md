@@ -45,5 +45,7 @@ What changed in each release of Token Sonar.
 - Switches for the `%` sign, the window tags and the percentage inside the
   gauge.
 - A switch to hide the popup button that opens the usage page.
+- `tokensonar icons fetch`: downloads the official Claude and Codex logos
+  for the top bar, in place of the extension's own icons.
 
 [Unreleased]: https://github.com/cantona/tokensonar/commits/master
