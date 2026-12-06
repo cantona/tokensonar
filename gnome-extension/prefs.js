@@ -1069,7 +1069,7 @@ export default class TokenSonarPreferences extends ExtensionPreferences {
             ['all', 'All, side by side'],
             ['short', '5-hour'],
             ['long', 'Weekly'],
-        ], 'Falls back to the most used; with all, countdowns stay in the popup'));
+        ], 'Falls back to the most used; with all, windows that reset together share one countdown'));
         page.add(windows);
 
         const position = new Adw.PreferencesGroup({title: 'Panel position'});

@@ -37,6 +37,8 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {alertsStatus, configPath, findBinary, readEnv, toolError} from './shared.js';
 
 const SUPPORTED_SCHEMA = 4;
+// Windows that reset this close together share one countdown in the panel.
+const SAME_RESET_MS = 5 * 60 * 1000;
 // A connected sign-in is announced this long before it stops working.
 const SIGN_IN_REMINDER_SECONDS = 3 * 86400;
 // Running out this close to the reset reads as "just before reset", the
@@ -457,17 +459,22 @@ function resetCaption(window, nowMs) {
     return left <= 0 ? 'resetting now' : `resets in ${formatDuration(left)}`;
 }
 
+// Whether two windows reset together, so they can share one countdown.
+function resetTogether(a, b) {
+    if (!a?.resets_at || !b?.resets_at)
+        return false;
+    return Math.abs(Date.parse(a.resets_at) - Date.parse(b.resets_at)) <= SAME_RESET_MS;
+}
+
 // One gauge in the panel: ring or bar, percentage, countdown.
 class PanelGauge {
-    // Several gauges of one profile share the space, so they get a tag and
-    // leave the countdown to the popup.
+    // Several gauges of one profile share the space, so they get a tag.
     constructor(palette, settings, several) {
         this._palette = palette;
         this._settings = settings;
         this.root = new St.BoxLayout({style_class: 'cs-panel-gauge'});
         const style = settings.get_string('gauge-style');
         const size = settings.get_int('panel-gauge-size');
-        this._several = several;
         if (several) {
             this._tag = new St.Label({style_class: 'cs-panel-wtag', y_align: Clutter.ActorAlign.CENTER});
             this.root.add_child(this._tag);
@@ -491,7 +498,8 @@ class PanelGauge {
         this.root.add_child(this._reset);
     }
 
-    update(window, limitReached, nowMs) {
+    // `showReset`: the last gauge of the windows that reset together.
+    update(window, limitReached, nowMs, showReset) {
         const left = this._settings.get_boolean('show-usage-left');
         const view = shown(window, left);
         if (this._tag)
@@ -505,7 +513,7 @@ class PanelGauge {
         this._pct.set_style(window.level === 'ok' ? null : `color: ${cssColor(this._palette.level(window.level))};`);
         this._dot.setLevel(this._settings.get_boolean('show-pace-dot') ? paceWarning(window) : null);
         const seconds = secondsUntil(window.resets_at, nowMs);
-        this._reset.visible = !this._several && this._settings.get_boolean('show-reset') && seconds !== null;
+        this._reset.visible = showReset && this._settings.get_boolean('show-reset') && seconds !== null;
         this._reset.text = seconds !== null ? formatDuration(seconds, true) : '';
     }
 }
@@ -1063,8 +1071,10 @@ class Indicator extends PanelMenu.Button {
             const entry = this._panelGauges[i];
             const report = profile.report;
             if (report) {
-                panelWindows(report, mode).forEach((window, j) =>
-                    entry.gauges[j]?.update(window, report.limit_reached, nowMs));
+                const windows = panelWindows(report, mode);
+                windows.forEach((window, j) =>
+                    entry.gauges[j]?.update(window, report.limit_reached, nowMs,
+                        !resetTogether(window, windows[j + 1])));
                 if (entry.plan)
                     entry.plan.text = planBadge(report.plan);
             }
