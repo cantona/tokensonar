@@ -55,7 +55,7 @@ const PROVIDERS = {
         title: 'Codex',
         icon: 'codex.svg',
         monoIcon: 'codex-symbolic.svg',
-        usagePage: 'https://chatgpt.com/codex/settings/usage',
+        usagePage: 'https://chatgpt.com/settings/usage',
     },
     claude: {
         title: 'Claude',
