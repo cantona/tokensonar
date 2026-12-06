@@ -842,7 +842,7 @@ class Indicator extends PanelMenu.Button {
             'show-usage-left', 'panel-windows', 'show-pace-marker', 'show-pace-dot', 'show-percent-sign',
             'percent-in-gauge', 'show-window-tags', 'color-ok',
             'color-warn', 'color-crit', 'color-track', 'panel-gauge-size', 'popup-width',
-            'icon-style', 'show-account', 'reset-post-providers'])
+            'icon-style', 'show-account', 'show-usage-page-button', 'reset-post-providers'])
             this._settings.connectObject(`changed::${key}`, rerender, this);
         this._settings.connectObject('changed::selected-profiles', () => this._render(), this);
 
@@ -949,15 +949,15 @@ class Indicator extends PanelMenu.Button {
         });
         card.add_child(this._alertsButton);
 
-        const actions = new St.BoxLayout({style_class: 'cs-actions'});
+        this._actions = new St.BoxLayout({style_class: 'cs-actions'});
         this._usageButton = new St.Button({label: 'Usage page', style_class: 'cs-primary', x_expand: true, can_focus: true});
         this._usageButton.connect('clicked', () => {
             const page = PROVIDERS[this._selected()?.provider]?.usagePage;
             if (page)
                 this._open(page);
         });
-        actions.add_child(this._usageButton);
-        card.add_child(actions);
+        this._actions.add_child(this._usageButton);
+        card.add_child(this._actions);
 
         const footer = new St.BoxLayout({style_class: 'cs-footer'});
         this._updated = new St.Label({style_class: 'cs-updated', x_expand: true, y_align: Clutter.ActorAlign.CENTER});
@@ -1166,7 +1166,8 @@ class Indicator extends PanelMenu.Button {
             : '';
         this._account.text = who;
         this._account.visible = Boolean(who) && this._settings.get_boolean('show-account');
-        this._usageButton.visible = Boolean(provider);
+        // The row holds only this button, so it goes with it.
+        this._actions.visible = Boolean(provider) && this._settings.get_boolean('show-usage-page-button');
         this._usageButton.label = provider ? `${provider.title} usage page` : 'Usage page';
 
         const problems = [];

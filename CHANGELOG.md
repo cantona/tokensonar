@@ -44,5 +44,6 @@ What changed in each release of Token Sonar.
 - Windows that reset together share one countdown in the top bar.
 - Switches for the `%` sign, the window tags and the percentage inside the
   gauge.
+- A switch to hide the popup button that opens the usage page.
 
 [Unreleased]: https://github.com/cantona/tokensonar/commits/master

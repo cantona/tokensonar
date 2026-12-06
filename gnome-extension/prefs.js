@@ -1127,6 +1127,8 @@ export default class TokenSonarPreferences extends ExtensionPreferences {
             'Who is signed in, under the title; turn off when sharing the screen'));
         popup.add(switchRow(settings, 'show-pace-marker', 'Pace marker',
             'A line on each meter at the usage an even rate would give by now'));
+        popup.add(switchRow(settings, 'show-usage-page-button', 'Usage page button',
+            'Opens the Codex or Claude usage page in the browser'));
         popup.add(spinRow(settings, 'popup-width', 'Popup width', 280, 560, 10, 'Pixels'));
         page.add(popup);
 
@@ -1152,7 +1154,7 @@ export default class TokenSonarPreferences extends ExtensionPreferences {
 
         // Everything on this page, as its own row at the end rather than a
         // button squeezed into the first group's header.
-        const keys = COLOR_KEYS.map(([key]) => key).concat(['icon-style', 'show-account', 'show-pace-marker', 'popup-width', 'reset-post-providers']);
+        const keys = COLOR_KEYS.map(([key]) => key).concat(['icon-style', 'show-account', 'show-pace-marker', 'show-usage-page-button', 'popup-width', 'reset-post-providers']);
         const reset = new Adw.ButtonRow({title: 'Reset Appearance…'});
         reset.add_css_class('destructive-action');
         const syncReset = () => {
@@ -1163,7 +1165,7 @@ export default class TokenSonarPreferences extends ExtensionPreferences {
         reset.connect('activated', () => {
             const dialog = new Adw.AlertDialog({
                 heading: 'Reset appearance?',
-                body: 'Colors, icons, the account name, the pace marker, the popup width and the reset posts go back to their defaults.',
+                body: 'Colors, icons, the account name, the pace marker, the usage page button, the popup width and the reset posts go back to their defaults.',
             });
             dialog.add_response('cancel', 'Cancel');
             dialog.add_response('reset', 'Reset');

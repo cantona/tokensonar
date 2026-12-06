@@ -150,6 +150,10 @@
       <default>true</default>
       <summary>Show the pace marker on the popup meters</summary>
     </key>
+    <key name="show-usage-page-button" type="b">
+      <default>true</default>
+      <summary>Show the button that opens the provider's usage page in the popup</summary>
+    </key>
     <key name="show-pace-dot" type="b">
       <default>true</default>
       <summary>Show a dot next to a gauge whose pace heads for the warning or critical level</summary>
