@@ -42,5 +42,7 @@ What changed in each release of Token Sonar.
 - A pooled account with only extra usage shows its spend as a `$` gauge.
 - When Claude refuses usage (HTTP 403), the popup shows Claude's message.
 - Windows that reset together share one countdown in the top bar.
+- Switches for the `%` sign, the window tags and the percentage inside the
+  gauge.
 
 [Unreleased]: https://github.com/cantona/tokensonar/commits/master

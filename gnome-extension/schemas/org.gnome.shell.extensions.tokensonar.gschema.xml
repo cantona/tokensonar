@@ -51,6 +51,18 @@
       <default>true</default>
       <summary>Show the usage percentage in the panel</summary>
     </key>
+    <key name="show-percent-sign" type="b">
+      <default>true</default>
+      <summary>Show the % sign after the panel percentage</summary>
+    </key>
+    <key name="percent-in-gauge" type="b">
+      <default>false</default>
+      <summary>Draw the panel percentage over its gauge instead of beside it</summary>
+    </key>
+    <key name="show-window-tags" type="b">
+      <default>true</default>
+      <summary>Show the short window tag (5h, W, $) before each panel gauge</summary>
+    </key>
     <key name="show-reset" type="b">
       <default>true</default>
       <summary>Show the time until reset in the panel</summary>

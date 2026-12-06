@@ -324,9 +324,11 @@ function panelWindows(report, mode) {
 
 const Ring = GObject.registerClass({GTypeName: typeName('Ring')},
 class Ring extends St.DrawingArea {
-    _init(palette) {
+    // `thin`: a narrower stroke, leaving room for a number in the hole.
+    _init(palette, thin = false) {
         super._init({style_class: 'cs-ring', y_align: Clutter.ActorAlign.CENTER});
         this._palette = palette;
+        this._thin = thin;
         this._percent = null;
         this._level = null;
     }
@@ -340,7 +342,7 @@ class Ring extends St.DrawingArea {
     vfunc_repaint() {
         const cr = this.get_context();
         const [w, h] = this.get_surface_size();
-        const stroke = Math.max(2, Math.round(Math.min(w, h) / 6));
+        const stroke = Math.max(2, Math.round(Math.min(w, h) / (this._thin ? 10 : 6)));
         const radius = Math.min(w, h) / 2 - stroke / 2;
         const start = -Math.PI / 2;
         cr.setLineWidth(stroke);
@@ -468,32 +470,49 @@ function resetTogether(a, b) {
 
 // One gauge in the panel: ring or bar, percentage, countdown.
 class PanelGauge {
-    // Several gauges of one profile share the space, so they get a tag.
-    constructor(palette, settings, several) {
+    // The optional tag says which window the gauge shows; a lone headline
+    // gauge needs it too, since it follows whichever window is fuller.
+    constructor(palette, settings) {
         this._palette = palette;
         this._settings = settings;
         this.root = new St.BoxLayout({style_class: 'cs-panel-gauge'});
         const style = settings.get_string('gauge-style');
-        const size = settings.get_int('panel-gauge-size');
-        if (several) {
+        const inside = settings.get_boolean('percent-in-gauge') && style !== 'none';
+        // A number inside needs a gauge big enough to read it in: at least
+        // a 24 px ring or a 14 px tall bar, whatever the size setting.
+        const size = inside ? Math.max(24, settings.get_int('panel-gauge-size'))
+            : settings.get_int('panel-gauge-size');
+        if (settings.get_boolean('show-window-tags')) {
             this._tag = new St.Label({style_class: 'cs-panel-wtag', y_align: Clutter.ActorAlign.CENTER});
             this.root.add_child(this._tag);
         }
         if (style === 'ring') {
-            this._gauge = new Ring(palette);
+            this._gauge = new Ring(palette, inside);
             this._gauge.set_style(`width: ${size}px; height: ${size}px;`);
         } else if (style === 'bar') {
             this._gauge = new MeterBar(palette, {style_class: 'cs-panel-bar', x_expand: false, y_align: Clutter.ActorAlign.CENTER});
-            this._gauge.set_style(`width: ${size * 2}px; height: ${Math.max(4, Math.round(size / 3))}px;`);
+            const height = inside ? Math.round(size * 0.6) : Math.max(4, Math.round(size / 3));
+            this._gauge.set_style(`width: ${size * 2}px; height: ${height}px;`);
         }
-        if (this._gauge)
-            this.root.add_child(this._gauge);
         this._pct = new St.Label({style_class: 'cs-panel-pct', y_align: Clutter.ActorAlign.CENTER});
-        const dotSize = Math.max(5, Math.round(size / 3));
+        if (inside) {
+            // The number drawn over the gauge, centred, sized to fit it.
+            const stack = new St.Widget({layout_manager: new Clutter.BinLayout(), y_align: Clutter.ActorAlign.CENTER});
+            stack.add_child(this._gauge);
+            this._pct.x_align = Clutter.ActorAlign.CENTER;
+            this._font = `font-size: ${Math.round(size * 0.42)}px;`;
+            stack.add_child(this._pct);
+            this.root.add_child(stack);
+            this._inside = true;
+        } else {
+            if (this._gauge)
+                this.root.add_child(this._gauge);
+            this.root.add_child(this._pct);
+        }
+        const dotSize = Math.max(5, Math.round(settings.get_int('panel-gauge-size') / 3));
         this._dot = new PaceDot(palette, {y_align: Clutter.ActorAlign.CENTER});
         this._dot.set_style(`width: ${dotSize}px; height: ${dotSize}px;`);
         this._reset = new St.Label({style_class: 'cs-panel-reset', y_align: Clutter.ActorAlign.CENTER});
-        this.root.add_child(this._pct);
         this.root.add_child(this._dot);
         this.root.add_child(this._reset);
     }
@@ -509,8 +528,15 @@ class PanelGauge {
         else if (this._gauge)
             this._gauge.setValue(window.used_percent, null, window.level);
         this._pct.visible = this._settings.get_boolean('show-percentage');
-        this._pct.text = limitReached && window.used_percent >= 100 ? 'limit' : `${Math.round(view.percent)}%`;
-        this._pct.set_style(window.level === 'ok' ? null : `color: ${cssColor(this._palette.level(window.level))};`);
+        // Inside the gauge there is no room for the sign.
+        const sign = this._settings.get_boolean('show-percent-sign') && !this._inside ? '%' : '';
+        const full = limitReached && window.used_percent >= 100;
+        this._pct.text = full ? (this._inside ? '!' : 'limit') : `${Math.round(view.percent)}${sign}`;
+        // Over the gauge the number keeps the text colour: in the level's
+        // colour it would vanish into the fill under it.
+        const color = window.level === 'ok' || this._inside
+            ? '' : `color: ${cssColor(this._palette.level(window.level))};`;
+        this._pct.set_style(`${this._font ?? ''}${color}` || null);
         this._dot.setLevel(this._settings.get_boolean('show-pace-dot') ? paceWarning(window) : null);
         const seconds = secondsUntil(window.resets_at, nowMs);
         this._reset.visible = showReset && this._settings.get_boolean('show-reset') && seconds !== null;
@@ -813,7 +839,8 @@ class Indicator extends PanelMenu.Button {
             this._render();
         };
         for (const key of ['gauge-style', 'show-icon', 'show-percentage', 'show-reset', 'show-plan',
-            'show-usage-left', 'panel-windows', 'show-pace-marker', 'show-pace-dot', 'color-ok',
+            'show-usage-left', 'panel-windows', 'show-pace-marker', 'show-pace-dot', 'show-percent-sign',
+            'percent-in-gauge', 'show-window-tags', 'color-ok',
             'color-warn', 'color-crit', 'color-track', 'panel-gauge-size', 'popup-width',
             'icon-style', 'show-account', 'reset-post-providers'])
             this._settings.connectObject(`changed::${key}`, rerender, this);
@@ -1047,7 +1074,7 @@ class Indicator extends PanelMenu.Button {
                 if (profile.report) {
                     const windows = panelWindows(profile.report, mode);
                     for (let i = 0; i < windows.length; i++) {
-                        const gauge = new PanelGauge(this._palette, this._settings, windows.length > 1 || Boolean(windows[i].spend));
+                        const gauge = new PanelGauge(this._palette, this._settings);
                         entry.gauges.push(gauge);
                         group.add_child(gauge.root);
                     }

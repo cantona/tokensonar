@@ -1055,6 +1055,21 @@ export default class TokenSonarPreferences extends ExtensionPreferences {
         elements.add(choiceRow(settings, 'gauge-style', 'Usage gauge',
             [['ring', 'Circle'], ['bar', 'Bar'], ['none', 'None']]));
         elements.add(switchRow(settings, 'show-percentage', 'Usage percentage'));
+        const signRow = switchRow(settings, 'show-percent-sign', 'Show the % sign');
+        elements.add(signRow);
+        elements.add(switchRow(settings, 'percent-in-gauge', 'Percentage inside the gauge',
+            'Drawn over the circle or bar instead of beside it; bigger, without the % sign'));
+        // Inside the gauge the sign is never drawn; with no gauge the
+        // number stays beside it.
+        const syncSign = () => {
+            signRow.sensitive = !(settings.get_boolean('percent-in-gauge') &&
+                settings.get_string('gauge-style') !== 'none');
+        };
+        settings.connect('changed::percent-in-gauge', syncSign);
+        settings.connect('changed::gauge-style', syncSign);
+        syncSign();
+        elements.add(switchRow(settings, 'show-window-tags', 'Window tags',
+            '5h, W or $ before each gauge, for the window it shows'));
         elements.add(switchRow(settings, 'show-pace-dot', 'Pace dot',
             'Appears when the current pace heads for a worse color than the gauge: amber or red'));
         elements.add(switchRow(settings, 'show-reset', 'Time until reset'));
