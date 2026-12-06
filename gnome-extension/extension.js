@@ -669,8 +669,23 @@ class Store {
     // `page` is read and cleared by the Settings window, also when it is
     // already open.
     openPreferences(page = '') {
+        // The Settings service shows one window at a time, ours or another
+        // extension's, and refuses a second request without raising the
+        // first, so raise it here.
+        const open = global.display.list_all_windows()
+            .filter(w => w.get_wm_class() === 'org.gnome.Shell.Extensions');
+        const ours = open.find(w => w.get_title() === this._extension.metadata.name);
+        if (open.length && !ours) {
+            Main.notify(this._extension.metadata.name,
+                `Close the settings of “${open[0].get_title()}” first`);
+            Main.activateWindow(open[0]);
+            return;
+        }
         this.settings.set_string('prefs-page', page);
-        this._extension.openPreferences();
+        if (ours)
+            Main.activateWindow(ours);
+        else
+            this._extension.openPreferences();
     }
 
     // Whether the watcher is set up for each provider, for the popup's empty
