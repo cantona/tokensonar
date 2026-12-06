@@ -4,6 +4,8 @@ What changed in each release of Token Sonar.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-06
+
 ### Added
 - `tokensonar usage`: every signed-in Codex and Claude profile, with each
   usage window (5-hour, weekly, per-model weekly, code review), the time
@@ -48,4 +50,5 @@ What changed in each release of Token Sonar.
 - `tokensonar icons fetch`: downloads the official Claude and Codex logos
   for the top bar, in place of the extension's own icons.
 
-[Unreleased]: https://github.com/cantona/tokensonar/commits/master
+[Unreleased]: https://github.com/cantona/tokensonar/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/cantona/tokensonar/releases/tag/v0.1.0
