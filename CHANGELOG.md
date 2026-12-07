@@ -16,6 +16,8 @@ What changed in each release of Token Sonar.
 - In the colour icon style, a fetched black-and-white logo no longer takes
   the place of a colour icon: with logos fetched by 0.1.0, Codex shows its
   built-in colour icon until `tokensonar icons fetch` runs again.
+- In the popup, a fetched logo lines up with the meters below it instead of
+  sitting 2 px to their left.
 
 ## [0.1.0] - 2026-12-06
 

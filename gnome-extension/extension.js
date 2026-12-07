@@ -930,15 +930,18 @@ class Indicator extends PanelMenu.Button {
 
         const header = new St.BoxLayout({style_class: 'cs-header'});
         this._logo = new St.Icon({style_class: 'cs-logo', y_align: Clutter.ActorAlign.CENTER});
-        // The icons keep a margin inside their canvas; shift them so the drawn
-        // edge lines up with the meters below. A negative CSS margin breaks the
-        // popup's layout, so this is a translation, scaled like the stylesheet.
+        // The built-in icons keep a margin inside their canvas; shift them so
+        // the drawn edge lines up with the meters below. A fetched logo fills
+        // its canvas and stays put. A negative CSS margin breaks the popup's
+        // layout, so this is a translation, scaled like the stylesheet.
         const theme = St.ThemeContext.get_for_stage(global.stage);
-        const shiftLogo = () => {
-            this._logo.translation_x = -2 * theme.scale_factor;
+        this._shiftLogo = () => {
+            const fetched = this._logo.gicon instanceof Gio.FileIcon &&
+                this._logo.gicon.get_file().has_prefix(Gio.File.new_for_path(fetchedIconsDir()));
+            this._logo.translation_x = fetched ? 0 : -2 * theme.scale_factor;
         };
-        shiftLogo();
-        theme.connectObject('notify::scale-factor', shiftLogo, this);
+        this._shiftLogo();
+        theme.connectObject('notify::scale-factor', this._shiftLogo, this);
         const titles = new St.BoxLayout({...VERTICAL, style_class: 'cs-titles', x_expand: true, y_align: Clutter.ActorAlign.CENTER});
         this._title = new St.Label({text: 'Token Sonar', style_class: 'cs-title'});
         // Opacity rather than a colour, so it follows both the light and the dark shell theme.
@@ -1205,6 +1208,7 @@ class Indicator extends PanelMenu.Button {
         const storeError = this._store.error;
 
         this._logo.gicon = profile ? this._store.providerIcon(profile.provider) : this._store.icon('tokensonar-symbolic.svg');
+        this._shiftLogo();
         this._title.text = profile ? profileTitle(profile) : 'Token Sonar';
         const account = profile?.account;
         const who = account
