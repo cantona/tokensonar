@@ -4,6 +4,16 @@ What changed in each release of Token Sonar.
 
 ## [Unreleased]
 
+### Changed
+- `tokensonar icons fetch` downloads the logos from LobeHub Icons instead of
+  thesvg.org, which adds a colour Codex logo for the colour icon style. Run
+  it again to get it.
+
+### Fixed
+- In the colour icon style, a fetched black-and-white logo no longer takes
+  the place of a colour icon: with logos fetched by 0.1.0, Codex shows its
+  built-in colour icon until `tokensonar icons fetch` runs again.
+
 ## [0.1.0] - 2026-12-06
 
 ### Added

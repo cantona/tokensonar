@@ -476,12 +476,12 @@ and Codex icons in `gnome-extension/icons/` and the screenshots are drawn
 for this project and are not those services' logos.
 
 To see the official logos instead, run `tokensonar icons fetch`. It
-downloads them from thesvg.org into `~/.local/share/tokensonar/icons/`
-(`$XDG_DATA_HOME` if set) for your own use, and refuses a file that
-differs from the one this version expects. The top bar switches to them
-within seconds; delete that folder to go back. Codex has only a
-black-and-white logo there, so it follows the panel text colour in both icon
-styles.
+downloads them from [LobeHub Icons](https://github.com/lobehub/lobe-icons)
+into `~/.local/share/tokensonar/icons/` (`$XDG_DATA_HOME` if set) for your
+own use, and refuses a file that differs from the one this version
+expects. The colour Codex logo loses the white tile behind it, which would
+show as a white square on a dark top bar. The top bar switches to them
+within seconds; delete that folder to go back.
 
 ## Troubleshooting
 

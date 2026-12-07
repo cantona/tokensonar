@@ -94,7 +94,7 @@ Commands:
     --no-browser    print the address instead of opening the browser
     --json          report progress as JSON lines
   logout            remove a sign-in made with login
-  icons fetch       save the official Claude and Codex logos from thesvg.org
+  icons fetch       save the official Claude and Codex logos from LobeHub Icons
                     for the GNOME extension to show instead of its own icons;
                     they are trademarks of their owners, for your own use
 

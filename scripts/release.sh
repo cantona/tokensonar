@@ -4,7 +4,8 @@
 # release.sh: the Token Sonar release, step by step, as its maintainer runs it.
 #
 #   release.sh prepare <ver> <date>        bump versions, date the changelogs
-#   release.sh check                       privacy scan, tests, package dry runs
+#   release.sh check                       privacy scan, tests, a logo download,
+#                                          package dry runs
 #   release.sh commit  <ver> <msg-file>    release commit and annotated tag
 #   release.sh push    <ver>               privacy scan, push master and the tag (asks)
 #   release.sh deb     <ver>               build the .deb from the tag, lintian, checksum
@@ -167,7 +168,7 @@ EOF
 }
 
 cmd_check() {
-	local log=${TMPDIR:-/tmp}/tokensonar-release-check.log rc=0 ver
+	local log=${TMPDIR:-/tmp}/tokensonar-release-check.log rc=0 ver icons
 	ver=$(current_version)
 	say "versions agree: $ver"
 	[ "$(extension_version)" = "$ver" ] || die "gnome-extension/metadata.json says $(extension_version), Cargo.toml $ver"
@@ -179,6 +180,11 @@ cmd_check() {
 	cargo fmt --check || die "cargo fmt --check failed"
 	cargo clippy --locked --all-targets -q -- -D warnings || die "clippy failed"
 	cargo test --locked -q > "$log" 2>&1 || { tail -30 "$log"; die "tests failed"; }
+	say "icons fetch: the pinned logos download and every edit applies"
+	icons=$(mktemp -d)
+	XDG_DATA_HOME=$icons cargo run --locked -q -- icons fetch > "$log" 2>&1 || rc=$?
+	rm -rf "$icons"
+	[ "$rc" = 0 ] || { cat "$log"; die "tokensonar icons fetch failed"; }
 	say "extension schema"
 	glib-compile-schemas --strict --dry-run gnome-extension/schemas || die "the settings schema does not compile"
 	say "third-party notices match Cargo.lock"

@@ -678,18 +678,17 @@ class Store {
     }
 
     // A `-symbolic` file is recoloured by the shell to match the panel text.
-    // The official logos `tokensonar icons fetch` saved take the place of the
-    // built-in icons. Codex has only a black-and-white one, used for both
-    // styles.
+    // A logo `tokensonar icons fetch` saved takes the place of the built-in
+    // icon of the same style, so a colour icon never turns black and white.
     providerIcon(provider) {
         const entry = PROVIDERS[provider];
         if (!entry)
             return this.icon('tokensonar-symbolic.svg');
         const file = this.settings.get_string('icon-style') === 'mono' ? entry.monoIcon : entry.icon;
-        const fetched = [file, entry.monoIcon]
-            .map(name => GLib.build_filenamev([fetchedIconsDir(), name]))
-            .find(path => GLib.file_test(path, GLib.FileTest.IS_REGULAR));
-        return fetched ? Gio.icon_new_for_string(fetched) : this.icon(file);
+        const fetched = GLib.build_filenamev([fetchedIconsDir(), file]);
+        return GLib.file_test(fetched, GLib.FileTest.IS_REGULAR)
+            ? Gio.icon_new_for_string(fetched)
+            : this.icon(file);
     }
 
     // `page` is read and cleared by the Settings window, also when it is
