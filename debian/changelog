@@ -1,3 +1,9 @@
+tokensonar (0.1.1-1) unstable; urgency=medium
+
+  * New upstream release 0.1.1; see CHANGELOG.md.
+
+ -- Su Kang Yin <paradyse@gmail.com>  Mon, 07 Dec 2026 23:55:00 +0800
+
 tokensonar (0.1.0-1) unstable; urgency=medium
 
   * Initial release.

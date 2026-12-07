@@ -4,6 +4,8 @@ What changed in each release of Token Sonar.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-07
+
 ### Changed
 - `tokensonar` with no command prints usage after its watch round, also
   when the X check fails; `--daemon`, `--test-email` and `--dry-run` leave
@@ -65,5 +67,6 @@ What changed in each release of Token Sonar.
 - `tokensonar icons fetch`: downloads the official Claude and Codex logos
   for the top bar, in place of the extension's own icons.
 
-[Unreleased]: https://github.com/cantona/tokensonar/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/cantona/tokensonar/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/cantona/tokensonar/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/cantona/tokensonar/releases/tag/v0.1.0
