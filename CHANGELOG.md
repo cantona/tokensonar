@@ -5,6 +5,9 @@ What changed in each release of Token Sonar.
 ## [Unreleased]
 
 ### Changed
+- `tokensonar` with no command prints usage after its watch round, also
+  when the X check fails; `--daemon`, `--test-email` and `--dry-run` leave
+  it out.
 - `tokensonar icons fetch` downloads the logos from LobeHub Icons instead of
   thesvg.org, which adds a colour Codex logo for the colour icon style. Run
   it again to get it.

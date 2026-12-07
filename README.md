@@ -303,7 +303,10 @@ tokensonar watch                       # one round (same as --once)
 tokensonar watch --daemon              # poll every POLL_INTERVAL_SECONDS (default 1800, 30 min)
 ```
 
-`tokensonar` with no command is `tokensonar watch`.
+`tokensonar` with no command runs one watch round, then prints usage as
+`tokensonar usage` does, also when the X check fails (no credits, no token).
+Its exit status is the round's. `--daemon`, `--test-email` and `--dry-run`
+leave the usage out.
 
 <p align="center"><img src="terminal.png" alt="tokensonar usage on a terminal: Codex Plus and Claude Pro, each window with a green usage bar and its reset time; the Codex weekly pace reads in red: out in about 2 days 8 hours at this rate" width="551"></p>
 

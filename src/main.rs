@@ -71,7 +71,9 @@ limit resets (banked and global), reporting them by email. The GNOME top-bar
 extension reads `tokensonar usage --json`.
 
 Commands:
-  watch             check the WATCH accounts on X and email reset posts (default)
+  watch             check the WATCH accounts on X and email reset posts (default;
+                    with no command typed, a single round is followed by
+                    usage, even if X fails, unless --dry-run)
     --once          run one round and exit (default)
     --daemon        keep running, polling every POLL_INTERVAL_SECONDS
     --test-email    send a test email only
@@ -138,6 +140,8 @@ struct Args {
     no_browser: bool,
     /// `icons fetch`, the one thing `icons` does.
     fetch: bool,
+    /// No command was typed: after one watch round, print usage as well.
+    then_usage: bool,
 }
 
 enum Parsed {
@@ -173,7 +177,8 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Parsed> {
         }
         _ => Command::Watch,
     };
-    if iter.peek().is_some_and(|a| !a.starts_with('-')) {
+    let named = iter.peek().is_some_and(|a| !a.starts_with('-'));
+    if named {
         iter.next();
     }
 
@@ -193,6 +198,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Parsed> {
         code: false,
         no_browser: false,
         fetch: false,
+        then_usage: false,
     };
     let takes_provider = matches!(command, Command::Login | Command::Logout);
     while let Some(arg) = iter.next() {
@@ -310,6 +316,7 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Parsed> {
         bail!("{USAGE}\n\nicons needs fetch");
     }
     args.mode = mode.unwrap_or(Mode::Once);
+    args.then_usage = !named && args.mode == Mode::Once && !args.dry_run;
     Ok(Parsed::Run(args))
 }
 
@@ -480,7 +487,27 @@ fn run(args: &Args) -> Result<()> {
     };
     debug!("settings from {}", env_file.display());
     match args.command {
-        Command::Watch => run_watch(args, &Config::from_env_file(&env_file)?),
+        Command::Watch => {
+            let watched = Config::from_env_file(&env_file)
+                .and_then(|config| run_watch(args, &config));
+            // An X failure (no credits, no token) must not hide the usage. A
+            // usage failure is reported, but the exit status stays the round's.
+            if args.then_usage
+                && let Err(e) = UsageSettings::from_env_file(&env_file)
+                    .and_then(|settings| run_usage(args, &settings))
+            {
+                let message = format!("{e:#}");
+                // A broken settings file fails both parts the same way.
+                if watched
+                    .as_ref()
+                    .err()
+                    .is_none_or(|w| format!("{w:#}") != message)
+                {
+                    error!("{message}");
+                }
+            }
+            watched
+        }
         Command::Usage => run_usage(args, &UsageSettings::from_env_file(&env_file)?),
         Command::Profiles => {
             run_profiles(args, &UsageSettings::from_env_file(&env_file)?)
@@ -537,6 +564,17 @@ mod tests {
         let a = args(&[]).unwrap().unwrap();
         assert_eq!((a.command, a.mode), (Command::Watch, Mode::Once));
         assert_eq!(a.env_file, None);
+        assert!(a.then_usage);
+        for typed in [
+            &["watch"][..],
+            &["--daemon"],
+            &["--test-email"],
+            &["watch", "--once"],
+        ] {
+            assert!(!args(typed).unwrap().unwrap().then_usage, "{typed:?}");
+        }
+        assert!(!args(&["--dry-run"]).unwrap().unwrap().then_usage);
+        assert!(args(&["--once", "--verbose"]).unwrap().unwrap().then_usage);
         let a = args(&[
             "--daemon",
             "--dry-run",
