@@ -632,6 +632,123 @@ mod tests {
         assert!(!text.contains('\x1b'));
     }
 
+    /// The terminal sample in the README: two live profiles at 10:00 UTC.
+    fn readme_sample(color: bool) -> String {
+        let now = at("2027-01-05T10:00:00Z");
+        let live = |plan: &str, windows, spend| Report {
+            source: Source::Live,
+            observed_at: now,
+            plan: Some(plan.into()),
+            limit_reached: false,
+            banked_resets: None,
+            credits: None,
+            spend,
+            live_error: None,
+            windows,
+            headline: Some(0),
+            latest_reset_post: None,
+        };
+        let week = |label, used, resets, projected, out| WindowView {
+            window_seconds: 7 * 86400,
+            ..window(label, used, resets, projected, out)
+        };
+        let mut codex = profile(
+            Provider::Codex,
+            "codex",
+            Some(live(
+                "plus",
+                vec![
+                    window("5h", 35.0, "2027-01-05T12:10:00Z", Some(62.0), None),
+                    WindowView {
+                        projected_level: Level::Crit,
+                        ..week(
+                            "Weekly",
+                            30.0,
+                            "2027-01-11T10:00:00Z",
+                            None,
+                            Some(201_600),
+                        )
+                    },
+                ],
+                None,
+            )),
+            None,
+        );
+        codex.account = Some(Account {
+            name: Some("Ada Example".into()),
+            email: None,
+            organization: None,
+        });
+        let mut claude = profile(
+            Provider::Claude,
+            "claude",
+            Some(live(
+                "pro",
+                vec![
+                    window("5h", 62.0, "2027-01-05T11:05:00Z", Some(79.0), None),
+                    week("Weekly", 28.0, "2027-01-08T10:00:00Z", Some(49.0), None),
+                    week(
+                        "Weekly · Fable",
+                        12.0,
+                        "2027-01-08T10:00:00Z",
+                        Some(21.0),
+                        None,
+                    ),
+                ],
+                Some(Spend {
+                    used: 12.5,
+                    limit: Some(50.0),
+                    currency: Some("USD".into()),
+                    percent: Some(25.0),
+                    level: Level::Ok,
+                }),
+            )),
+            None,
+        );
+        claude.account = Some(Account {
+            name: Some("Ada".into()),
+            email: None,
+            organization: Some("Example Co".into()),
+        });
+        let doc = Overview {
+            schema: crate::usage::SCHEMA,
+            generated_at: now,
+            profiles: vec![codex, claude],
+        };
+        let style = Style {
+            color,
+            bar_width: 30,
+        };
+        render_in(&doc, &style, now, &FixedOffset::east_opt(0).unwrap())
+    }
+
+    /// Writes the sample in colour to `$README_SAMPLE_OUT`, for
+    /// scripts/terminal_sample.py to draw terminal.png from.
+    #[test]
+    #[ignore]
+    fn readme_sample_in_colour() {
+        let path =
+            std::env::var_os("README_SAMPLE_OUT").expect("README_SAMPLE_OUT is not set");
+        std::fs::write(path, readme_sample(true)).unwrap();
+    }
+
+    #[test]
+    fn readme_has_the_sample_as_plain_text() {
+        let readme = include_str!("../README.md");
+        let sample = format!("```\n{}```\n", readme_sample(false));
+        assert!(readme.contains(&sample), "README.md lacks:\n{sample}");
+    }
+
+    #[test]
+    fn readme_sample_is_coloured_by_level() {
+        let text = readme_sample(true);
+        assert!(
+            text.contains("\x1b[31mout in ~2d 8h at this rate\x1b[0m"),
+            "{text}"
+        );
+        assert!(text.contains("\x1b[32m 35% used\x1b[0m"), "{text}");
+    }
+
     #[test]
     fn renders_errors_with_the_sign_in_command() {
         let doc = Overview {

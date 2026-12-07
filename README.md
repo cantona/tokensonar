@@ -305,6 +305,10 @@ tokensonar watch --daemon              # poll every POLL_INTERVAL_SECONDS (defau
 
 `tokensonar` with no command is `tokensonar watch`.
 
+<p align="center"><img src="terminal.png" alt="tokensonar usage on a terminal: Codex Plus and Claude Pro, each window with a green usage bar and its reset time; the Codex weekly pace reads in red: out in about 2 days 8 hours at this rate" width="551"></p>
+
+<details><summary>The same as plain text</summary>
+
 ```
  Codex  PLUS                   live · 10:00
  Ada Example
@@ -338,6 +342,8 @@ tokensonar watch --daemon              # poll every POLL_INTERVAL_SECONDS (defau
   ███████▌░░░░░░░░░░░░░░░░░░░░░░   25% used
   USD 12.50 of 50.00 spent
 ```
+
+</details>
 
 On a terminal the bars are coloured by usage now and the pace caption by where
 the pace leads (red above: at 30% a day into the week, the limit runs out in

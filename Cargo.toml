@@ -13,7 +13,7 @@ keywords = ["claude", "codex", "rate-limit", "gnome-shell", "token-usage"]
 categories = ["command-line-utilities", "development-tools", "visualization"]
 # The extension is installed from the .deb or a checkout, never from the
 # crate.
-exclude = ["/debian", "/scripts", "/gnome-extension", "/preview.png", "/panel-styles.png", "/.gitignore"]
+exclude = ["/debian", "/scripts", "/gnome-extension", "/preview.png", "/panel-styles.png", "/terminal.png", "/.gitignore"]
 
 [dependencies]
 anyhow = "1.0.105"
